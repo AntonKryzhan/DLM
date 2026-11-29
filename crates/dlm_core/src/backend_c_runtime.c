@@ -2957,110 +2957,34 @@ static DV *dvb_fv_concat(DV *a, DV *b) {
     if (y->u.fv.n) memcpy(d + x->u.fv.n, y->u.fv.d, sizeof(double) * y->u.fv.n);
     return dv_some(dvf_vec_take(d, n));
 }
-static double dvf_matmul_cell(const double *a, const double *b, size_t inner, size_t columns, size_t j) {
-    double sum = 0.0;
-    for (size_t l = 0; l < inner; l++) {
-        double product = a[l] * b[l * columns + j];
-        sum = sum + product;
+static DV *dvf_matmul_result(DV *a, DV *b, size_t rows, size_t inner, size_t cols, unsigned routes) {
+    if (!rows || !cols) return dv_some(dvf_vec(0, 0));
+    double *out = dvf_scratch(rows * cols);
+    const double *left = a->u.fv.d, *right = b->u.fv.d;
+    if (!inner) {
+        memset(out, 0, rows * cols * sizeof(double));
+    } else if (!dm_matmul_execute(left, right, out, rows, inner, cols, routes)) {
+        for (size_t i = 0; i < rows; i++)
+            for (size_t j = 0; j < cols; j++)
+                out[i * cols + j] = dm_matmul_cell(left + i * inner, right, inner, cols, j);
     }
-    return sum;
+    return dv_some(dvf_vec_take(out, rows * cols));
 }
-
-#ifndef DN_CPU_PROFILE
-#define DN_CPU_PROFILE 0
-#endif
-#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
-#include <immintrin.h>
-#define DVF_MATMUL_AVX2 1
-__attribute__((target("avx2"))) static void dvf_matmul_avx2(
-    const double *a, const double *b, double *out, size_t rows, size_t inner, size_t columns
-) {
-    for (size_t i = 0; i < rows; i++) {
-        const double *row = a + i * inner;
-        double *dst = out + i * columns;
-        size_t j = 0;
-        for (; j + 16 <= columns; j += 16) {
-            __m256d sums[4] = { _mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd() };
-            for (size_t l = 0; l < inner; l++) {
-                __m256d left = _mm256_set1_pd(row[l]);
-                const double *right = b + l * columns + j;
-                for (size_t g = 0; g < 4; g++)
-                    sums[g] = _mm256_add_pd(sums[g], _mm256_mul_pd(left, _mm256_loadu_pd(right + 4 * g)));
-            }
-            for (size_t g = 0; g < 4; g++) _mm256_storeu_pd(dst + j + 4 * g, sums[g]);
-        }
-        for (; j + 4 <= columns; j += 4) {
-            __m256d sum = _mm256_setzero_pd();
-            for (size_t l = 0; l < inner; l++) {
-                __m256d right = _mm256_loadu_pd(b + l * columns + j);
-                sum = _mm256_add_pd(sum, _mm256_mul_pd(_mm256_set1_pd(row[l]), right));
-            }
-            _mm256_storeu_pd(dst + j, sum);
-        }
-        for (; j < columns; j++) dst[j] = dvf_matmul_cell(row, b, inner, columns, j);
-    }
-}
-#else
-#define DVF_MATMUL_AVX2 0
-#endif
-
-static void dvf_matmul_blocked(
-    const double *a, const double *b, double *out, size_t rows, size_t inner, size_t columns
-) {
-    for (size_t i = 0; i < rows; i++) {
-        double *dst = out + i * columns;
-        for (size_t start = 0; start < columns; start += DLM_MATH_MATMUL_BLOCK_COLUMNS) {
-            size_t end = start + DLM_MATH_MATMUL_BLOCK_COLUMNS;
-            if (end > columns) end = columns;
-            for (size_t l = 0; l < inner; l++) {
-                const double left = a[i * inner + l];
-                const double *right = b + l * columns;
-                for (size_t j = start; j < end; j++) {
-                    double product = left * right[j];
-                    dst[j] = dst[j] + product;
-                }
-            }
-        }
-    }
-}
-
-static bool dvf_matmul_finite(const double *values, size_t len) {
-    for (size_t i = 0; i < len; i++) if (!isfinite(values[i])) return false;
-    return true;
-}
-
 static DV *dvb_fv_matmul(DV *av, DV *bv, DV *nv, DV *mv, DV *kv) {
     DV *a = dvf_vec_of(av, "fv_matmul"), *b = dvf_vec_of(bv, "fv_matmul");
     nat_t n = dv_nat_of(nv, "fv_matmul"), m = dv_nat_of(mv, "fv_matmul"), k = dv_nat_of(kv, "fv_matmul");
     if ((m && n > (nat_t)a->u.fv.n / m) || n * m != (nat_t)a->u.fv.n || (k && m > (nat_t)b->u.fv.n / k) || m * k != (nat_t)b->u.fv.n) return DV_NONE;
     if (k && n > (nat_t)DVF_VEC_MAX / k) return DV_NONE;
     if (!n || !k) return dv_some(dvf_vec(0, 0));
-    size_t N = (size_t)n, M = (size_t)m, K = (size_t)k;
-    double *c = dvf_scratch(N * K);
-    const double *left = a->u.fv.d, *right = b->u.fv.d;
-    nat_t work = n * m * k;
-    bool wide_enough = K >= DLM_MATH_MATMUL_MIN_COLUMNS && M >= DLM_MATH_MATMUL_MIN_INNER;
-    bool blocked = DN_CPU_PROFILE != 1 && wide_enough && work >= DLM_MATH_MATMUL_BLOCK_WORK;
-    bool avx2 = false;
-#if DVF_MATMUL_AVX2
-    avx2 = DN_CPU_PROFILE != 1 && DN_CPU_PROFILE != 2 && wide_enough
-        && work >= DLM_MATH_MATMUL_AVX2_WORK && __builtin_cpu_supports("avx2");
-#endif
-    if ((blocked || avx2) && dvf_matmul_finite(left, a->u.fv.n) && dvf_matmul_finite(right, b->u.fv.n)) {
-#if DVF_MATMUL_AVX2
-        if (avx2) dvf_matmul_avx2(left, right, c, N, M, K);
-        else
-#endif
-        {
-            memset(c, 0, N * K * sizeof(double));
-            dvf_matmul_blocked(left, right, c, N, M, K);
-        }
-        if (dvf_matmul_finite(c, N * K)) return dv_some(dvf_vec_take(c, N * K));
-    }
-    for (size_t i = 0; i < N; i++)
-        for (size_t j = 0; j < K; j++)
-            c[i * K + j] = dvf_matmul_cell(left + i * M, right, M, K, j);
-    return dv_some(dvf_vec_take(c, N * K));
+    size_t rows = (size_t)n, inner = (size_t)m, cols = (size_t)k;
+    return dvf_matmul_result(a, b, rows, inner, cols, dm_matmul_routes(rows, inner, cols));
+}
+static DV *dvb_fv_matmul_sized(
+    DV *av, DV *bv, size_t rows, size_t inner, size_t cols, unsigned routes
+) {
+    DV *a = dvf_vec_of(av, "fv_matmul"), *b = dvf_vec_of(bv, "fv_matmul");
+    if (a->u.fv.n != rows * inner || b->u.fv.n != inner * cols) return DV_NONE;
+    return dvf_matmul_result(a, b, rows, inner, cols, routes);
 }
 /* Gaussian elimination with partial pivoting (float.rs solve) */
 static DV *dvb_fv_solve(DV *av, DV *bv, DV *nv) {
@@ -3097,16 +3021,22 @@ static DV *dvb_fv_solve(DV *av, DV *bv, DV *nv) {
     for (size_t i = 0; i < n; i++) if (!isfinite(x[i])) { free(x); return DV_NONE; }
     return dv_some(dvf_vec_take(x, n));
 }
+static DV *dvf_transpose_result(DV *a, size_t rows, size_t cols) {
+    if (!a->u.fv.n) return dv_some(dvf_vec(0, 0));
+    double *d = dvf_scratch(a->u.fv.n);
+    dlm_math_cpu_transpose(a->u.fv.d, d, rows, cols);
+    return dv_some(dvf_vec_take(d, a->u.fv.n));
+}
 static DV *dvb_fv_transpose(DV *av, DV *rv, DV *cv) {
     DV *a = dvf_vec_of(av, "fv_transpose");
     nat_t r = dv_nat_of(rv, "fv_transpose"), c = dv_nat_of(cv, "fv_transpose");
     if ((c && r > (nat_t)a->u.fv.n / c) || r * c != (nat_t)a->u.fv.n) return DV_NONE;
-    if (!a->u.fv.n) return dv_some(dvf_vec(0, 0));
-    size_t R = (size_t)r, C = (size_t)c;
-    double *d = dvf_scratch(a->u.fv.n);
-    for (size_t i = 0; i < R; i++)
-        for (size_t j = 0; j < C; j++) d[j * R + i] = a->u.fv.d[i * C + j];
-    return dv_some(dvf_vec_take(d, a->u.fv.n));
+    return dvf_transpose_result(a, (size_t)r, (size_t)c);
+}
+static DV *dvb_fv_transpose_sized(DV *av, size_t rows, size_t cols) {
+    DV *a = dvf_vec_of(av, "fv_transpose");
+    if (a->u.fv.n != rows * cols) return DV_NONE;
+    return dvf_transpose_result(a, rows, cols);
 }
 
 /* ---- v0.115: natural-number vectors and graph algorithms (crate::graph) ----
@@ -4044,50 +3974,13 @@ static DV *dvb_la_cg(DV *rp, DV *ix, DV *vl, DV *bv, DV *tv, DV *iv) {
 #define DVA_TAU 6.283185307179586
 #define DVA_LP_EPS 1e-9
 #define DVA_LP_ITERATIONS 50000
-/* interleaved complex transform of x[2n]; 0 when refused */
-static double *dva_fft(const double *x, size_t len, int inverse) {
-    if (len % 2) return 0;
+static double *dva_fft_impl(const double *x, size_t len, int inverse, bool radix2) {
     size_t n = len / 2;
-    bool radix2 = n == 0 || (n & (n - 1)) == 0;
-    if (!radix2 && n > DLM_MATH_DFT_MAX) return 0;
     double sign = inverse ? 1.0 : -1.0;
     double *a = dvf_scratch(len);
     if (radix2) {
         if (len) memcpy(a, x, sizeof(double) * len);
-        unsigned bits = 0;
-        while (((size_t)1 << bits) < n) bits++;
-        for (size_t i = 0; i < n; i++) {
-            size_t j = 0;
-            for (unsigned b = 0; b < bits; b++) j = (j << 1) | ((i >> b) & 1);
-            if (j > i) {
-                double t = a[2 * i]; a[2 * i] = a[2 * j]; a[2 * j] = t;
-                t = a[2 * i + 1]; a[2 * i + 1] = a[2 * j + 1]; a[2 * j + 1] = t;
-            }
-        }
-        for (size_t step = 2; step <= n; step *= 2) {
-            double ang = sign * DVA_TAU / (double)step;
-            size_t half = step / 2;
-            double factors[DLM_MATH_FFT_TWIDDLE_BLOCK][2];
-            for (size_t start = 0; start < half; start += DLM_MATH_FFT_TWIDDLE_BLOCK) {
-                size_t count = half - start;
-                if (count > DLM_MATH_FFT_TWIDDLE_BLOCK) count = DLM_MATH_FFT_TWIDDLE_BLOCK;
-                for (size_t j = 0; j < count; j++) {
-                    double t = ang * (double)(start + j);
-                    factors[j][0] = cos(t); factors[j][1] = sin(t);
-                }
-                for (size_t i = 0; i < n; i += step)
-                    for (size_t j = 0; j < count; j++) {
-                        double wr = factors[j][0], wi = factors[j][1];
-                        size_t p = 2 * (i + start + j), q = p + step;
-                        double br = a[q], bi = a[q + 1];
-                        double r1 = br * wr, r2 = bi * wi, i1 = br * wi, i2 = bi * wr;
-                        double vr = r1 - r2, vi = i1 + i2;
-                        double ur = a[p], ui = a[p + 1];
-                        a[p] = ur + vr; a[p + 1] = ui + vi;
-                        a[q] = ur - vr; a[q + 1] = ui - vi;
-                    }
-            }
-        }
+        dlm_math_cpu_fft(a, n, sign);
     } else {
         double ang = sign * DVA_TAU / (double)n;
         double *twiddles = dvf_scratch(2 * n);
@@ -4116,6 +4009,14 @@ static double *dva_fft(const double *x, size_t len, int inverse) {
     }
     return a;
 }
+/* interleaved complex transform of x[2n]; 0 when refused */
+static double *dva_fft(const double *x, size_t len, int inverse) {
+    if (len % 2) return 0;
+    size_t n = len / 2;
+    bool radix2 = n == 0 || (n & (n - 1)) == 0;
+    if (!radix2 && n > DLM_MATH_DFT_MAX) return 0;
+    return dva_fft_impl(x, len, inverse, radix2);
+}
 static DV *dva_fft_dv(DV *xv, int inverse, const char *op) {
     DV *x = dvf_vec_of(xv, op);
     double *a = dva_fft(x->u.fv.d, x->u.fv.n, inverse);
@@ -4123,6 +4024,28 @@ static DV *dva_fft_dv(DV *xv, int inverse, const char *op) {
 }
 static DV *dvb_fft_forward(DV *x) { return dva_fft_dv(x, 0, "fft_forward"); }
 static DV *dvb_fft_inverse(DV *x) { return dva_fft_dv(x, 1, "fft_inverse"); }
+static DV *dvb_fft_sized(DV *xv, size_t len, int inverse, bool radix2) {
+    const char *op = inverse ? "fft_inverse" : "fft_forward";
+    DV *x = dvf_vec_of(xv, op);
+    if (x->u.fv.n != len) return dva_fft_dv(x, inverse, op);
+    return dv_some(dvf_vec_take(dva_fft_impl(x->u.fv.d, len, inverse, radix2), len));
+}
+static DV *dva_convolve_result(DV *a, DV *b, size_t size) {
+    size_t p = a->u.fv.n, q = b->u.fv.n;
+    if (!p || !q) return dv_some(dvf_vec(0, 0));
+    size_t len = p + q - 1;
+    double *pa = dvf_scratch(2 * size), *pb = dvf_scratch(2 * size);
+    for (size_t i = 0; i < 2 * size; i++) { pa[i] = 0.0; pb[i] = 0.0; }
+    for (size_t i = 0; i < p; i++) pa[2 * i] = a->u.fv.d[i];
+    for (size_t i = 0; i < q; i++) pb[2 * i] = b->u.fv.d[i];
+    dlm_math_cpu_convolve(pa, pb, size);
+    free(pb);
+    double *out = dvf_scratch(len);
+    double divisor = (double)size;
+    for (size_t i = 0; i < len; i++) out[i] = pa[2 * i] / divisor;
+    free(pa);
+    return dv_some(dvf_vec_take(out, len));
+}
 static DV *dvb_fft_convolve(DV *av, DV *bv) {
     DV *a = dvf_vec_of(av, "fft_convolve"), *b = dvf_vec_of(bv, "fft_convolve");
     size_t p = a->u.fv.n, q = b->u.fv.n;
@@ -4130,21 +4053,12 @@ static DV *dvb_fft_convolve(DV *av, DV *bv) {
     size_t len = p + q - 1, size = 1;
     while (size < len) size *= 2;
     if (size > DVF_VEC_MAX / 2) return DV_NONE;
-    double *pa = dvf_scratch(2 * size), *pb = dvf_scratch(2 * size);
-    for (size_t i = 0; i < 2 * size; i++) { pa[i] = 0.0; pb[i] = 0.0; }
-    for (size_t i = 0; i < p; i++) pa[2 * i] = a->u.fv.d[i];
-    for (size_t i = 0; i < q; i++) pb[2 * i] = b->u.fv.d[i];
-    double *fa = dva_fft(pa, 2 * size, 0), *fb = dva_fft(pb, 2 * size, 0);
-    for (size_t k = 0; k < size; k++) {
-        double ar = fa[2 * k], ai = fa[2 * k + 1], br = fb[2 * k], bi = fb[2 * k + 1];
-        double r1 = ar * br, r2 = ai * bi, i1 = ar * bi, i2 = ai * br;
-        pa[2 * k] = r1 - r2; pa[2 * k + 1] = i1 + i2;
-    }
-    double *back = dva_fft(pa, 2 * size, 1);
-    double *out = dvf_scratch(len);
-    for (size_t i = 0; i < len; i++) out[i] = back[2 * i];
-    free(pa); free(pb); free(fa); free(fb); free(back);
-    return dv_some(dvf_vec_take(out, len));
+    return dva_convolve_result(a, b, size);
+}
+static DV *dvb_fft_convolve_sized(DV *av, DV *bv, size_t p, size_t q, size_t size) {
+    DV *a = dvf_vec_of(av, "fft_convolve"), *b = dvf_vec_of(bv, "fft_convolve");
+    if (a->u.fv.n != p || b->u.fv.n != q) return dvb_fft_convolve(a, b);
+    return dva_convolve_result(a, b, size);
 }
 
 static uint32_t dva_ntt_mul(uint32_t a, uint32_t b) {
@@ -6966,14 +6880,12 @@ static DV *dvb_kd_radius(DV *pv, DV *dv, DV *cv, DV *rv) {
 }
 
 /* ---- v0.123: 2-D FFT, STFT, wavelets, IIR (crate::spectral) ---- */
-static DV *dvq_fft2(DV *xv, DV *rv, DV *cv, int inverse, const char *op) {
-    DV *X = dvf_vec_of(xv, op);
-    nat_t rr = dv_nat_of(rv, op), cc = dv_nat_of(cv, op);
-    if (rr > (nat_t)DVF_VEC_MAX || cc > (nat_t)DVF_VEC_MAX || rr * cc * 2 != (nat_t)X->u.fv.n) return DV_NONE;
+static DV *dvq_fft2_result(DV *X, size_t r, size_t c, int inverse) {
     if (!X->u.fv.n) return dv_some(dvf_vec(0, 0));
-    size_t r = (size_t)rr, c = (size_t)cc;
-    double *a = dvf_scratch(X->u.fv.n), *col = dvf_scratch(2 * r);
-    if (X->u.fv.n) memcpy(a, X->u.fv.d, sizeof(double) * X->u.fv.n);
+    double *a = dvf_scratch(X->u.fv.n);
+    memcpy(a, X->u.fv.d, sizeof(double) * X->u.fv.n);
+    if (dlm_math_cpu_fft2(a, r, c, inverse)) return dv_some(dvf_vec_take(a, X->u.fv.n));
+    double *col = dvf_scratch(2 * r);
     for (size_t i = 0; i < r; i++) {
         double *row = dva_fft(a + 2 * i * c, 2 * c, inverse);
         if (!row) { free(a); free(col); return DV_NONE; }
@@ -6989,6 +6901,17 @@ static DV *dvq_fft2(DV *xv, DV *rv, DV *cv, int inverse, const char *op) {
     }
     free(col);
     return dv_some(dvf_vec_take(a, X->u.fv.n));
+}
+static DV *dvq_fft2(DV *xv, DV *rv, DV *cv, int inverse, const char *op) {
+    DV *x = dvf_vec_of(xv, op);
+    nat_t rr = dv_nat_of(rv, op), cc = dv_nat_of(cv, op);
+    if (rr > (nat_t)DVF_VEC_MAX || cc > (nat_t)DVF_VEC_MAX || rr * cc * 2 != (nat_t)x->u.fv.n) return DV_NONE;
+    return dvq_fft2_result(x, (size_t)rr, (size_t)cc, inverse);
+}
+static DV *dvb_fft2_sized(DV *xv, size_t r, size_t c, int inverse) {
+    DV *x = dvf_vec_of(xv, inverse ? "fft2_inverse" : "fft2_forward");
+    if (x->u.fv.n != r * c * 2) return DV_NONE;
+    return dvq_fft2_result(x, r, c, inverse);
 }
 static DV *dvb_fft2_forward(DV *x, DV *r, DV *c) { return dvq_fft2(x, r, c, 0, "fft2_forward"); }
 static DV *dvb_fft2_inverse(DV *x, DV *r, DV *c) { return dvq_fft2(x, r, c, 1, "fft2_inverse"); }

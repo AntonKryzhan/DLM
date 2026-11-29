@@ -11,8 +11,15 @@ fn main() {
     for (name, value) in [
         ("MATMUL_BLOCK_WORK", config::MATMUL_BLOCK_WORK),
         ("MATMUL_AVX2_WORK", config::MATMUL_AVX2_WORK),
+        ("MATMUL_AVX512_WORK", config::MATMUL_AVX512_WORK),
         ("MATMUL_MIN_COLUMNS", config::MATMUL_MIN_COLUMNS),
         ("MATMUL_MIN_INNER", config::MATMUL_MIN_INNER),
+        ("MATMUL_AVX512_MIN_ROWS", config::MATMUL_AVX512_MIN_ROWS),
+        ("MATMUL_AVX512_MIN_COLUMNS", config::MATMUL_AVX512_MIN_COLUMNS),
+        ("MATMUL_AVX512_MIN_INNER", config::MATMUL_AVX512_MIN_INNER),
+        ("MATMUL_ROUTE_BLOCKED", config::MATMUL_ROUTE_BLOCKED),
+        ("MATMUL_ROUTE_AVX2", config::MATMUL_ROUTE_AVX2),
+        ("MATMUL_ROUTE_AVX512", config::MATMUL_ROUTE_AVX512),
         ("MATMUL_BLOCK_COLUMNS", config::MATMUL_BLOCK_COLUMNS),
         ("FFT_TWIDDLE_BLOCK", config::FFT_TWIDDLE_BLOCK),
         ("CSR_PARALLEL_ROWS", config::CSR_PARALLEL_ROWS),
@@ -39,9 +46,10 @@ fn main() {
     let shaders = read("shaders/spv.inc");
     let executor = read("vulkan.c");
     let kernels = read("compute.c");
+    let cpu = read("cpu.c");
     let csr = read("csr.c");
     let source = format!(
-        "#if defined(_WIN32) || defined(__linux__)\n#define VK_NO_PROTOTYPES\n{vulkan}\n#undef VK_NO_PROTOTYPES\n{shaders}\n#endif\n{executor}\n{kernels}\n{csr}\n"
+        "#if defined(_WIN32) || defined(__linux__)\n#define VK_NO_PROTOTYPES\n{vulkan}\n#undef VK_NO_PROTOTYPES\n{shaders}\n#endif\n{executor}\n{kernels}\n{cpu}\n{csr}\n"
     );
     std::fs::write(out.join("math_compute.c"), &source).expect("write embedded compute source");
     println!("cargo:rustc-check-cfg=cfg(dlm_math_compute)");

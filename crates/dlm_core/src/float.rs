@@ -162,6 +162,19 @@ pub fn zip(a: &[f64], b: &[f64], f: impl Fn(f64, f64) -> f64) -> Option<Vec<f64>
     (a.len() == b.len()).then(|| a.iter().zip(b).map(|(x, y)| f(*x, *y)).collect())
 }
 
+#[cfg(dlm_math_compute)]
+extern "C" {
+    fn dlm_math_cpu_matmul(
+        a: *const f64,
+        b: *const f64,
+        out: *mut f64,
+        rows: usize,
+        inner: usize,
+        columns: usize,
+    ) -> std::ffi::c_int;
+    fn dlm_math_cpu_transpose(a: *const f64, out: *mut f64, rows: usize, columns: usize);
+}
+
 pub fn matmul(a: &[f64], b: &[f64], n: u128, m: u128, k: u128) -> Option<Vec<f64>> {
     if n.checked_mul(m)? != a.len() as u128
         || m.checked_mul(k)? != b.len() as u128
@@ -178,26 +191,30 @@ pub fn matmul(a: &[f64], b: &[f64], n: u128, m: u128, k: u128) -> Option<Vec<f64
         return Some(c);
     }
 
-    use crate::math_dispatch::{host_avx2, plan_matmul, Algorithm};
-    let plan = plan_matmul(n, m, k, host_avx2());
-    if plan.algorithm != Algorithm::ScalarMatmul && a.iter().chain(b).all(|x| x.is_finite()) {
-        match plan.algorithm {
-            #[cfg(target_arch = "x86_64")]
-            // SAFETY: the CPU check established AVX2 and the lengths were verified above.
-            Algorithm::Avx2Matmul => unsafe { matmul_avx2(a, b, &mut c, m, k) },
-            _ => matmul_blocked(a, b, &mut c, m, k),
-        }
-        if c.iter().all(|x| x.is_finite()) {
-            return Some(c);
+    #[cfg(dlm_math_compute)]
+    // SAFETY: the lengths were validated and the output is a separate allocation.
+    if unsafe { dlm_math_cpu_matmul(a.as_ptr(), b.as_ptr(), c.as_mut_ptr(), n, m, k) } != 0 {
+        return Some(c);
+    }
+    #[cfg(not(dlm_math_compute))]
+    {
+        use crate::math_dispatch::{host_avx2, plan_matmul, Algorithm};
+        let plan = plan_matmul(n, m, k, host_avx2());
+        if plan.algorithm != Algorithm::ScalarMatmul && a.iter().chain(b).all(|x| x.is_finite()) {
+            match plan.algorithm {
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: the CPU check established AVX2 and the lengths were verified above.
+                Algorithm::Avx2Matmul => unsafe { matmul_avx2(a, b, &mut c, m, k) },
+                _ => matmul_blocked(a, b, &mut c, m, k),
+            }
+            if c.iter().all(|x| x.is_finite()) {
+                return Some(c);
+            }
         }
     }
-    for i in 0..n {
-        for j in 0..k {
-            let mut s = 0.0;
-            for l in 0..m {
-                s += a[i * m + l] * b[l * k + j];
-            }
-            c[i * k + j] = s;
+    for (row, out) in a.chunks_exact(m).zip(c.chunks_exact_mut(k)) {
+        for (column, value) in out.iter_mut().enumerate() {
+            *value = matmul_cell(row, b, k, column);
         }
     }
     Some(c)
@@ -212,6 +229,7 @@ fn matmul_cell(row: &[f64], b: &[f64], columns: usize, column: usize) -> f64 {
     sum
 }
 
+#[cfg(not(dlm_math_compute))]
 fn matmul_blocked(a: &[f64], b: &[f64], c: &mut [f64], inner: usize, columns: usize) {
     use crate::math_dispatch::config::MATMUL_BLOCK_COLUMNS as BLOCK;
     for (row, out) in a.chunks_exact(inner).zip(c.chunks_exact_mut(columns)) {
@@ -227,7 +245,7 @@ fn matmul_blocked(a: &[f64], b: &[f64], c: &mut [f64], inner: usize, columns: us
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(dlm_math_compute)))]
 #[target_feature(enable = "avx2")]
 unsafe fn matmul_avx2(a: &[f64], b: &[f64], c: &mut [f64], inner: usize, columns: usize) {
     use std::arch::x86_64::*;
@@ -274,7 +292,16 @@ pub fn transpose(a: &[f64], rows: u128, cols: u128) -> Option<Vec<f64>> {
         return Some(Vec::new());
     }
     let (r, c) = (rows as usize, cols as usize);
+    if r == 1 || c == 1 {
+        return Some(a.to_vec());
+    }
     let mut out = vec![0.0; a.len()];
+    #[cfg(dlm_math_compute)]
+    // SAFETY: both buffers have r*c elements and are disjoint.
+    unsafe {
+        dlm_math_cpu_transpose(a.as_ptr(), out.as_mut_ptr(), r, c);
+    }
+    #[cfg(not(dlm_math_compute))]
     for i in 0..r {
         for j in 0..c {
             out[j * r + i] = a[i * c + j];

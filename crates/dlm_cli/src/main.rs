@@ -704,7 +704,7 @@ fn print_usage_and_exit(code: i32) -> ! {
     eprintln!("  dlm matrix-q-export <input.qmat> <out.qproof>");
     eprintln!("  dlm matrix-q-check <proof.qproof> [expected.qmat]");
     eprintln!("  dlm matrix-q [--bits N] [--work N] [--inverse] [--solve rhs.qmat] <matrix.qmat>");
-    eprintln!("  dlm math-plan [list|matmul ROWS INNER COLS|fft POINTS|convolve LEFT RIGHT|ntt LEFT RIGHT|vulkan]");
+    eprintln!("  dlm math-plan [list|matmul ROWS INNER COLS|fft POINTS|convolve LEFT RIGHT|ntt LEFT RIGHT|vulkan [--verify]]");
     eprintln!("  dlm homology --prime <p> <complex.simp>  # oriented Fp runtime computation");
     eprintln!("  dlm homology <complex.simp>  # exact F2 runtime computation");
     eprintln!("  dlm homology-export <complex.simp> <out.f2proof>");

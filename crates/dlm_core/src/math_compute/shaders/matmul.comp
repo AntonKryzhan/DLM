@@ -12,6 +12,41 @@ layout(std430, binding = 1) readonly buffer Right { Real b[]; };
 layout(std430, binding = 2) writeonly buffer Output { Real c[]; };
 layout(push_constant) uniform Job { uint op, rows, inner, columns, step, offset, paired, bits; } job;
 
+#ifdef DLM_MATMUL_TILED
+shared Real left_tile[16][16];
+shared Real right_tile[16][16];
+
+void main() {
+    uint x = gl_LocalInvocationID.x, y = gl_LocalInvocationID.y;
+    uint row = 16 * gl_WorkGroupID.y + y, col = 16 * gl_WorkGroupID.x + x;
+    precise Real s00 = Real(0), s01 = Real(0), s10 = Real(0), s11 = Real(0);
+    for (uint start = 0; start < job.inner; start += 16) {
+        for (uint dy = 0; dy < 16; dy += 8) {
+            for (uint dx = 0; dx < 16; dx += 8) {
+                uint i = row + dy, j = col + dx;
+                uint ka = start + x + dx, kb = start + y + dy;
+                left_tile[y + dy][x + dx] = i < job.rows && ka < job.inner ? a[i * job.inner + ka] : Real(0);
+                right_tile[y + dy][x + dx] = j < job.columns && kb < job.inner ? b[kb * job.columns + j] : Real(0);
+            }
+        }
+        barrier();
+        uint count = min(16u, job.inner - start);
+        for (uint k = 0; k < count; k++) {
+            Real a0 = left_tile[y][k], a1 = left_tile[y + 8][k];
+            Real b0 = right_tile[k][x], b1 = right_tile[k][x + 8];
+            s00 = s00 + a0 * b0;
+            s01 = s01 + a0 * b1;
+            s10 = s10 + a1 * b0;
+            s11 = s11 + a1 * b1;
+        }
+        barrier();
+    }
+    if (row < job.rows && col < job.columns) c[row * job.columns + col] = s00;
+    if (row < job.rows && col + 8 < job.columns) c[row * job.columns + col + 8] = s01;
+    if (row + 8 < job.rows && col < job.columns) c[(row + 8) * job.columns + col] = s10;
+    if (row + 8 < job.rows && col + 8 < job.columns) c[(row + 8) * job.columns + col + 8] = s11;
+}
+#else
 shared Real left_tile[8][8];
 shared Real right_tile[8][8];
 
@@ -34,3 +69,4 @@ void main() {
     }
     if (i < job.rows && j < job.columns) c[i * job.columns + j] = sum;
 }
+#endif

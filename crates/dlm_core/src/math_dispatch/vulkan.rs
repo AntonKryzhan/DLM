@@ -35,6 +35,198 @@ impl fmt::Display for ProbeError {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeviceKind {
+    Discrete,
+    Integrated,
+    Virtual,
+    Software,
+    Other,
+}
+
+impl DeviceKind {
+    pub fn is_physical_gpu(self) -> bool {
+        matches!(self, Self::Discrete | Self::Integrated)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ComputeDevice {
+    pub device: Device,
+    pub name: String,
+    pub kind: DeviceKind,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub api_version: (u32, u32, u32),
+    pub device_local_bytes: u64,
+    pub host_visible_local_bytes: u64,
+    pub device_local_budget: Option<u64>,
+    pub max_storage_bytes: u32,
+    pub max_shared_bytes: u32,
+    pub timeline_semaphore: bool,
+    pub synchronization2: bool,
+    pub timestamp_bits: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ComputeExecution {
+    pub device_index: usize,
+    pub kernel: &'static str,
+    pub timeline_semaphore: bool,
+    pub synchronization2: bool,
+    pub gpu_nanoseconds: Option<f64>,
+    memory_modes: u32,
+}
+
+impl ComputeExecution {
+    pub fn memory_paths(self) -> impl Iterator<Item = &'static str> {
+        [
+            (1, "device-local"),
+            (2, "mapped-device-local"),
+            (4, "staged-device-local"),
+            (8, "host-visible"),
+        ]
+        .into_iter()
+        .filter_map(move |(mask, label)| (self.memory_modes & mask != 0).then_some(label))
+    }
+}
+
+/// Enumerate adapters using the same instance and ordinals as the compute executor.
+pub fn compute_devices() -> Result<Vec<ComputeDevice>, ProbeError> {
+    #[cfg(dlm_math_compute)]
+    return executor::devices();
+    #[cfg(not(dlm_math_compute))]
+    Err(ProbeError::UnsupportedPlatform)
+}
+
+/// Most recent confirmed Vulkan submission on this thread.
+pub fn last_compute_execution() -> Option<ComputeExecution> {
+    #[cfg(dlm_math_compute)]
+    return executor::last_execution();
+    #[cfg(not(dlm_math_compute))]
+    None
+}
+
+#[cfg(dlm_math_compute)]
+mod executor {
+    use super::{ComputeDevice, ComputeExecution, Device, DeviceKind, ProbeError};
+    use std::ffi::{c_int, CStr};
+    use std::mem::MaybeUninit;
+
+    #[repr(C)]
+    struct RawDevice {
+        local: u64,
+        mapped: u64,
+        budget: u64,
+        index: u32,
+        kind: u32,
+        vendor: u32,
+        device_id: u32,
+        api: u32,
+        family: u32,
+        caps: u32,
+        timestamps: u32,
+        fp64: u32,
+        int64: u32,
+        max_storage: u32,
+        max_shared: u32,
+        name: [u8; 256],
+    }
+
+    #[repr(C)]
+    struct RawExecution {
+        gpu_ns: f64,
+        index: u32,
+        memory_modes: u32,
+        timeline: u32,
+        sync2: u32,
+        timestamped: u32,
+        kernel: u32,
+    }
+
+    extern "C" {
+        fn dlm_math_vulkan_device_info(index: u32, out: *mut RawDevice) -> c_int;
+        fn dlm_math_vulkan_last_execution(out: *mut RawExecution) -> c_int;
+    }
+
+    pub(super) fn devices() -> Result<Vec<ComputeDevice>, ProbeError> {
+        let mut devices = Vec::new();
+        for index in 0..u32::MAX {
+            let mut out = MaybeUninit::<RawDevice>::uninit();
+            // SAFETY: the C executor fills the fixed-width struct on success.
+            let info = match unsafe { dlm_math_vulkan_device_info(index, out.as_mut_ptr()) } {
+                0 => return Ok(devices),
+                1 => unsafe { out.assume_init() },
+                _ => return Err(ProbeError::LoaderUnavailable),
+            };
+            devices.try_reserve(1).map_err(|_| ProbeError::Allocation)?;
+            devices.push(ComputeDevice {
+                device: Device {
+                    index: info.index as usize,
+                    compute_queue_family: (info.family != u32::MAX).then_some(info.family as usize),
+                    dedicated_compute: info.caps & 8 != 0,
+                    shader_float64: info.fp64 != 0,
+                    shader_int64: info.int64 != 0,
+                },
+                name: CStr::from_bytes_until_nul(&info.name)
+                    .map_err(|_| ProbeError::InvalidResponse("vkGetPhysicalDeviceProperties"))?
+                    .to_string_lossy()
+                    .into_owned(),
+                kind: match info.kind {
+                    1 => DeviceKind::Integrated,
+                    2 => DeviceKind::Discrete,
+                    3 => DeviceKind::Virtual,
+                    4 => DeviceKind::Software,
+                    _ => DeviceKind::Other,
+                },
+                vendor_id: info.vendor,
+                device_id: info.device_id,
+                api_version: (
+                    (info.api >> 22) & 127,
+                    (info.api >> 12) & 1023,
+                    info.api & 4095,
+                ),
+                device_local_bytes: info.local,
+                host_visible_local_bytes: info.mapped,
+                device_local_budget: (info.caps & 4 != 0 && info.budget != 0)
+                    .then_some(info.budget),
+                max_storage_bytes: info.max_storage,
+                max_shared_bytes: info.max_shared,
+                timeline_semaphore: info.caps & 1 != 0,
+                synchronization2: info.caps & 2 != 0,
+                timestamp_bits: info.timestamps,
+            });
+        }
+        Err(ProbeError::InvalidResponse("vkEnumeratePhysicalDevices"))
+    }
+
+    pub(super) fn last_execution() -> Option<ComputeExecution> {
+        let mut out = MaybeUninit::<RawExecution>::uninit();
+        // SAFETY: the C executor writes this structure when a submission completed.
+        if unsafe { dlm_math_vulkan_last_execution(out.as_mut_ptr()) } != 1 {
+            return None;
+        }
+        let result = unsafe { out.assume_init() };
+        let kernels = [
+            "matmul-fp32",
+            "matmul-fp64",
+            "vector-fp32",
+            "vector-fp64",
+            "ntt-montgomery-u32",
+            "matmul-tile16-fp32",
+            "matmul-tile16-fp64",
+        ];
+        Some(ComputeExecution {
+            device_index: result.index as usize,
+            kernel: kernels.get(result.kernel as usize).copied()?,
+            timeline_semaphore: result.timeline != 0,
+            synchronization2: result.sync2 != 0,
+            gpu_nanoseconds: (result.timestamped != 0).then_some(result.gpu_ns),
+            memory_modes: result.memory_modes,
+        })
+    }
+}
+
 pub fn probe() -> Result<Vec<Device>, ProbeError> {
     #[cfg(any(windows, target_os = "linux"))]
     {

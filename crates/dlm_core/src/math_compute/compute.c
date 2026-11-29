@@ -5,12 +5,6 @@
 #error Regenerate the NTT shader for the new modulus
 #endif
 
-#ifdef DLM_MATH_STATIC
-#define DM_API
-#else
-#define DM_API static
-#endif
-
 enum { DM_MATRIX = 1, DM_FFT, DM_CONVOLUTION, DM_CSR };
 typedef struct {
     uint32_t kind, n, inner, columns, inverse;
@@ -98,13 +92,19 @@ static unsigned dm_bits(uint32_t n) {
 }
 static void dm_vector_step(DmDispatch *steps, size_t *count, unsigned op, uint32_t n,
                            uint32_t step, uint32_t offset, bool paired, unsigned bits) {
-    uint32_t work = op == 2 ? n / 2 : n;
+    uint32_t work = op == 2 || op == 5 ? n / 2 : n;
     steps[(*count)++] = (DmDispatch){ .word = {op, n, 0, 0, step, offset, paired, bits}, .x = (work + 63) / 64, .y = 1 };
 }
 static void dm_transform(DmDispatch *steps, size_t *count, uint32_t n, uint32_t base,
                          uint32_t lanes, bool paired, bool inverse) {
-    if (n > 1) dm_vector_step(steps, count, 1, n, 0, 0, paired, dm_bits(n));
-    for (uint32_t step = 2; step <= n; step *= 2)
+    bool montgomery_input = lanes == 1 && !inverse;
+    if (n > 1 || montgomery_input) dm_vector_step(steps, count, 1, n, montgomery_input, 0, paired, dm_bits(n));
+    uint32_t step = 2;
+    if (n >= 128) {
+        dm_vector_step(steps, count, 5, n, 0, base, paired, 0);
+        step = 256;
+    }
+    for (; step <= n; step *= 2)
         dm_vector_step(steps, count, 2, n, step, base + lanes * (step / 2 - 1), paired, 0);
     if (inverse) dm_vector_step(steps, count, 4, n, 0, base + lanes * (n - 1), false, 0);
 }
@@ -160,9 +160,8 @@ static bool dm_float_dispatch(const DmFloatJob *job, const DmDispatch *steps, si
 }
 
 DM_API int dlm_math_should_try(uint64_t work) {
-    const char *selection = getenv("DLM_MATH_BACKEND");
-    if (selection && strcmp(selection, "cpu") == 0) return false;
-    return work >= (1u << 20) || (selection && strcmp(selection, "vulkan") == 0);
+    DmBackend backend = dm_backend();
+    return backend != DM_BACKEND_CPU && (work >= (1u << 20) || dm_forced(backend));
 }
 
 /* Return 1 only when the GPU variant fits the requested bound. The caller
@@ -261,7 +260,7 @@ static void dm_ntt_factors(uint32_t *factors, uint32_t points, bool inverse) {
         if (inverse) root = dm_modpow(root, p - 2);
         uint32_t factor = 1;
         for (uint32_t j = 0; j < step / 2; j++) {
-            factors[step / 2 - 1 + j] = factor;
+            factors[step / 2 - 1 + j] = (uint32_t)(((uint64_t)factor << 32) % p);
             factor = dm_modmul(factor, root);
         }
     }
@@ -275,8 +274,7 @@ DM_API int dlm_math_should_try_ntt(size_t left, size_t right) {
     while (points < len) points *= 2;
     uint64_t work = (uint64_t)points * dm_bits(points) * 3;
     if (!dlm_math_should_try(work)) return 0;
-    const char *selection = getenv("DLM_MATH_BACKEND");
-    return (selection && strcmp(selection, "vulkan") == 0)
+    return dm_forced(dm_backend())
         || (uint64_t)left * right > (work / 2 + points) * DLM_MATH_NTT_DIRECT_FACTOR;
 }
 

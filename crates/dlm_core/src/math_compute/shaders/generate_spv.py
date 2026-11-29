@@ -12,6 +12,8 @@ def main():
         ("vector32", "vector.comp", []),
         ("vector64", "vector.comp", ["-DDLM_DOUBLE=1"]),
         ("ntt", "vector.comp", ["-DDLM_NTT=1"]),
+        ("matmul_tiled32", "matmul.comp", ["-DDLM_MATMUL_TILED=1"]),
+        ("matmul_tiled64", "matmul.comp", ["-DDLM_DOUBLE=1", "-DDLM_MATMUL_TILED=1"]),
     ]
     lines = ["/* SPIR-V generated from matmul.comp and vector.comp, target Vulkan 1.0. */"]
     with TemporaryDirectory() as temp:
