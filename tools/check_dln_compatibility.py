@@ -79,6 +79,16 @@ REVIEWED_NATIVE_S2_UPDATES = {
     ),
 }
 
+# Admit the exact v0.152.1 Windows SEH unwind fix without replacing the
+# previously reviewed native runtime revision or historical snapshot digests.
+REVIEWED_WINDOWS_SEH_UPDATES = {
+    "crates/dlm_core/src/native/runtime.c": (
+        REVIEWED_NATIVE_S2_UPDATES["crates/dlm_core/src/native/runtime.c"][0],
+        "17fdcac62699020c96b2c2623e498521c29af7b9a0c3bfb691790819ac5c51aa",
+        "v0.152.1 MinGW x86-64 SEH longjmp establisher frame correction",
+    ),
+}
+
 # The final v0.151.0 math patchset changes these protected compiler sources.
 # Keep every historical baseline digest and the network C ABI snapshots intact.
 REVIEWED_MATH_UPDATES = {
@@ -263,6 +273,10 @@ def check(root, snapshot):
                 reviewed.append({"path": relative, "baseline_sha256": update[0], "current_sha256": update[1], "reason": update[2]})
                 continue
             update = REVIEWED_NATIVE_S2_UPDATES.get(relative)
+            if update and expected in update[0] and current_digest == update[1]:
+                reviewed.append({"path": relative, "baseline_sha256": expected, "current_sha256": update[1], "reason": update[2]})
+                continue
+            update = REVIEWED_WINDOWS_SEH_UPDATES.get(relative)
             if update and expected in update[0] and current_digest == update[1]:
                 reviewed.append({"path": relative, "baseline_sha256": expected, "current_sha256": update[1], "reason": update[2]})
                 continue
