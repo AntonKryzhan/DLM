@@ -10,6 +10,12 @@
 #include <float.h>
 #include <stdatomic.h>
 #include <setjmp.h>
+#if defined(__MINGW32__) && defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+/* MinGW-w64 x64 SEH longjmp needs the establisher frame, not the current
+   stack pointer; some setjmp.h revisions use the latter and can crash. */
+#undef setjmp
+#define setjmp(buf) _setjmp((buf), __builtin_frame_address(0))
+#endif
 #include <inttypes.h>
 #include <locale.h>
 #include <fenv.h>

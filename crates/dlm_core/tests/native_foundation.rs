@@ -661,9 +661,11 @@ fn checked_integer_errors_match_the_reference() {
     let d = dir();
     let exe = d.join("error");
     native::build::build(&m, &exe, &Default::default(), false).unwrap();
-    let r = Command::new(exe).output().unwrap();
-    assert_eq!(r.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&r.stderr).contains("integer overflow"));
+    for _ in 0..8 {
+        let r = Command::new(&exe).output().unwrap();
+        assert_eq!(r.status.code(), Some(1), "{}", String::from_utf8_lossy(&r.stderr));
+        assert!(String::from_utf8_lossy(&r.stderr).contains("integer overflow"));
+    }
     std::fs::remove_dir_all(d).unwrap();
 }
 
