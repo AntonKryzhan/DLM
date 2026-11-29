@@ -13,6 +13,8 @@ use std::process::Command;
 
 #[path = "backend_c_scalar.rs"]
 mod scalar;
+#[path = "backend_c_math.rs"]
+mod math;
 
 use crate::compile::{IrExpr, IrInit, IrOp, IrProgram};
 use crate::diagnostics::{Diagnostic, DiagnosticKind};
@@ -46,6 +48,8 @@ fn c_string(text: &str) -> String {
 struct Emitter<'a> {
     program: &'a IrProgram,
     temps: usize,
+    global_shapes: &'a [Option<math::Shape>],
+    local_shapes: Vec<Option<math::Shape>>,
     /// File-scope field-name arrays of record types (shared by all functions).
     record_fields: &'a mut Vec<Vec<String>>,
 }
@@ -73,6 +77,19 @@ impl Emitter<'_> {
         let function = &self.program.functions[id];
         let display = format!("fn:{}", function.name.rsplit('.').next().unwrap_or(&function.name));
         format!("dv_closure(f{id}, {}, {}, 0, 0)", function.params.len(), c_string(&display))
+    }
+
+    fn with_local_shape(
+        &mut self, slot: usize, value: &IrExpr, emit: impl FnOnce(&mut Self) -> String
+    ) -> String {
+        if slot >= self.local_shapes.len() {
+            return emit(self);
+        }
+        let shape = math::shape(value, self.global_shapes, &self.local_shapes);
+        let previous = std::mem::replace(&mut self.local_shapes[slot], shape);
+        let result = emit(self);
+        self.local_shapes[slot] = previous;
+        result
     }
 
     fn expr(&mut self, expr: &IrExpr) -> String {
@@ -112,6 +129,14 @@ impl Emitter<'_> {
                 if args.is_empty() {
                     return format!("dvb_{name}()");
                 }
+                if let Some(call) = math::specialize(name, args, self.global_shapes, &self.local_shapes) {
+                    let (prefix, first) = self.sequence(&args[..call.value_count]);
+                    let mut params: Vec<_> = (0..call.value_count)
+                        .map(|i| format!("t[{}]", first + i))
+                        .collect();
+                    params.extend(call.constants.iter().map(|n| format!("{n}ULL")));
+                    return format!("({prefix}{}({}))", call.symbol, params.join(", "));
+                }
                 let (prefix, first) = self.sequence(args);
                 let params: Vec<String> = (0..args.len()).map(|i| format!("t[{}]", first + i)).collect();
                 if name == "list" || name == "sequence" {
@@ -132,7 +157,11 @@ impl Emitter<'_> {
                 let t = self.temp();
                 format!("(t[{t}] = {}, dv_has_value(t[{t}]) ? dv_inner(t[{t}]) : {})", self.expr(a), self.expr(b))
             }
-            IrOp::Let { slot, value, body } => format!("(s[{slot}] = {}, {})", self.expr(value), self.expr(body)),
+            IrOp::Let { slot, value, body } => {
+                let code = self.expr(value);
+                let body = self.with_local_shape(*slot, value, |emitter| emitter.expr(body));
+                format!("(s[{slot}] = {code}, {body})")
+            }
             IrOp::Inject { left, value } => format!("dv_inject({}, {})", self.expr(value), u8::from(*left)),
             IrOp::Case(s, a, b) => {
                 let t = self.temp();
@@ -174,8 +203,9 @@ impl Emitter<'_> {
                 out
             }
             IrOp::Let { slot, value, body } => {
-                let value = self.expr(value);
-                format!("    s[{slot}] = {value};\n{}", self.tail(body, id, captures))
+                let code = self.expr(value);
+                let body = self.with_local_shape(*slot, value, |emitter| emitter.tail(body, id, captures));
+                format!("    s[{slot}] = {code};\n{body}")
             }
             IrOp::If(c, a, b) => {
                 let c = self.expr(c);
@@ -223,13 +253,17 @@ pub fn emit_c(program: &IrProgram) -> String {
     out.push_str(&scalar.declarations);
     out.push_str(&scalar.definitions);
     let mut record_fields: Vec<Vec<String>> = Vec::new();
+    let global_shapes = math::global_shapes(program);
     let mut functions = String::new();
     for (id, function) in program.functions.iter().enumerate() {
         if let Some(wrapper) = scalar.wrappers.get(&id) {
             functions.push_str(wrapper);
             continue;
         }
-        let mut emitter = Emitter { program, temps: 0, record_fields: &mut record_fields };
+        let mut emitter = Emitter {
+            program, temps: 0, record_fields: &mut record_fields,
+            global_shapes: &global_shapes, local_shapes: vec![None; function.slots],
+        };
         let tail = has_self_tail_call(&function.body, id);
         let body = if tail { emitter.tail(&function.body, id, function.captures) } else { emitter.expr(&function.body) };
         let temps = emitter.temps;
@@ -251,7 +285,10 @@ pub fn emit_c(program: &IrProgram) -> String {
     }
     let mut entry = String::from("static void dlm_program(void) {\n");
     for init in &program.init {
-        let mut emitter = Emitter { program, temps: 0, record_fields: &mut record_fields };
+        let mut emitter = Emitter {
+            program, temps: 0, record_fields: &mut record_fields,
+            global_shapes: &global_shapes, local_shapes: Vec::new(),
+        };
         let out = &mut entry;
         match init {
             IrInit::Global { index, expr } => {

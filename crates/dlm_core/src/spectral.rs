@@ -12,6 +12,14 @@ pub const DFT_MAX: usize = math_dispatch::config::DFT_MAX;
 pub const LP_EPS: f64 = 1e-9;
 pub const LP_ITERATIONS: usize = 50_000;
 
+#[cfg(dlm_math_compute)]
+extern "C" {
+    fn dlm_math_cpu_fft(a: *mut f64, n: usize, sign: f64);
+    fn dlm_math_cpu_convolve(left: *mut f64, right: *mut f64, n: usize);
+    fn dlm_math_cpu_fft2(a: *mut f64, rows: usize, columns: usize, inverse: std::ffi::c_int)
+        -> std::ffi::c_int;
+}
+
 pub fn fft(x: &[f64], inverse: bool) -> Option<Vec<f64>> {
     if x.len() % 2 != 0 {
         return None;
@@ -21,49 +29,13 @@ pub fn fft(x: &[f64], inverse: bool) -> Option<Vec<f64>> {
     let sign = if inverse { 1.0 } else { -1.0 };
     let mut out = if plan.algorithm == Algorithm::Radix2Fft {
         let mut a = x.to_vec();
-        let bits = n.trailing_zeros();
-        for i in 0..n {
-            let j = if bits == 0 {
-                0
-            } else {
-                i.reverse_bits() >> (usize::BITS - bits)
-            };
-            if j > i {
-                a.swap(2 * i, 2 * j);
-                a.swap(2 * i + 1, 2 * j + 1);
-            }
+        #[cfg(dlm_math_compute)]
+        // SAFETY: the buffer contains 2*n elements and the plan verified the radix-2 length.
+        unsafe {
+            dlm_math_cpu_fft(a.as_mut_ptr(), n, sign);
         }
-        let mut len = 2;
-        while len <= n {
-            let ang = sign * TAU / (len as f64);
-            let half = len / 2;
-            const BLOCK: usize = math_dispatch::config::FFT_TWIDDLE_BLOCK;
-            let mut twiddles = [(0.0, 0.0); BLOCK];
-            // Butterflies within a stage are independent. Reuse each factor
-            // across blocks while keeping the arithmetic of each output.
-            for start in (0..half).step_by(BLOCK) {
-                let factors = &mut twiddles[..(half - start).min(BLOCK)];
-                for (offset, factor) in factors.iter_mut().enumerate() {
-                    let t = ang * ((start + offset) as f64);
-                    *factor = (t.cos(), t.sin());
-                }
-                for i in (0..n).step_by(len) {
-                    for (offset, &(wr, wi)) in factors.iter().enumerate() {
-                        let j = start + offset;
-                        let (p, q) = (2 * (i + j), 2 * (i + j + half));
-                        let (br, bi) = (a[q], a[q + 1]);
-                        let (r1, r2, i1, i2) = (br * wr, bi * wi, br * wi, bi * wr);
-                        let (vr, vi) = (r1 - r2, i1 + i2);
-                        let (ur, ui) = (a[p], a[p + 1]);
-                        a[p] = ur + vr;
-                        a[p + 1] = ui + vi;
-                        a[q] = ur - vr;
-                        a[q + 1] = ui - vi;
-                    }
-                }
-            }
-            len *= 2;
-        }
+        #[cfg(not(dlm_math_compute))]
+        fft_radix2(&mut a, sign);
         a
     } else {
         let ang = sign * TAU / (n as f64);
@@ -96,6 +68,54 @@ pub fn fft(x: &[f64], inverse: bool) -> Option<Vec<f64>> {
     Some(out)
 }
 
+#[cfg(not(dlm_math_compute))]
+fn fft_radix2(a: &mut [f64], sign: f64) {
+    let n = a.len() / 2;
+    let bits = n.trailing_zeros();
+    for i in 0..n {
+        let j = if bits == 0 {
+            0
+        } else {
+            i.reverse_bits() >> (usize::BITS - bits)
+        };
+        if j > i {
+            a.swap(2 * i, 2 * j);
+            a.swap(2 * i + 1, 2 * j + 1);
+        }
+    }
+    let mut len = 2;
+    while len <= n {
+        let ang = sign * TAU / (len as f64);
+        let half = len / 2;
+        const BLOCK: usize = math_dispatch::config::FFT_TWIDDLE_BLOCK;
+        let mut twiddles = [(0.0, 0.0); BLOCK];
+        // Butterflies within a stage are independent. Reuse each factor
+        // across blocks while keeping the arithmetic of each output.
+        for start in (0..half).step_by(BLOCK) {
+            let factors = &mut twiddles[..(half - start).min(BLOCK)];
+            for (offset, factor) in factors.iter_mut().enumerate() {
+                let t = ang * ((start + offset) as f64);
+                *factor = (t.cos(), t.sin());
+            }
+            for i in (0..n).step_by(len) {
+                for (offset, &(wr, wi)) in factors.iter().enumerate() {
+                    let j = start + offset;
+                    let (p, q) = (2 * (i + j), 2 * (i + j + half));
+                    let (br, bi) = (a[q], a[q + 1]);
+                    let (r1, r2, i1, i2) = (br * wr, bi * wi, br * wi, bi * wr);
+                    let (vr, vi) = (r1 - r2, i1 + i2);
+                    let (ur, ui) = (a[p], a[p + 1]);
+                    a[p] = ur + vr;
+                    a[p + 1] = ui + vi;
+                    a[q] = ur - vr;
+                    a[q + 1] = ui - vi;
+                }
+            }
+        }
+        len *= 2;
+    }
+}
+
 /// Linear convolution of two real sequences through a power-of-two FFT.
 pub fn convolve(a: &[f64], b: &[f64]) -> Option<Vec<f64>> {
     if a.is_empty() || b.is_empty() {
@@ -110,16 +130,26 @@ pub fn convolve(a: &[f64], b: &[f64]) -> Option<Vec<f64>> {
         }
         v
     };
-    let (fa, fb) = (fft(&pad(a), false)?, fft(&pad(b), false)?);
-    let mut prod = vec![0.0; 2 * size];
-    for k in 0..size {
-        let (ar, ai, br, bi) = (fa[2 * k], fa[2 * k + 1], fb[2 * k], fb[2 * k + 1]);
-        let (r1, r2, i1, i2) = (ar * br, ai * bi, ar * bi, ai * br);
-        prod[2 * k] = r1 - r2;
-        prod[2 * k + 1] = i1 + i2;
+    let (mut left, mut right) = (pad(a), pad(b));
+    #[cfg(dlm_math_compute)]
+    // SAFETY: the planner established a radix-2 shape and both buffers are private.
+    unsafe {
+        dlm_math_cpu_convolve(left.as_mut_ptr(), right.as_mut_ptr(), size);
     }
-    let back = fft(&prod, true)?;
-    Some((0..len).map(|i| back[2 * i]).collect())
+    #[cfg(not(dlm_math_compute))]
+    {
+        fft_radix2(&mut left, -1.0);
+        fft_radix2(&mut right, -1.0);
+        for (a, b) in left.chunks_exact_mut(2).zip(right.chunks_exact(2)) {
+            let (ar, ai, br, bi) = (a[0], a[1], b[0], b[1]);
+            a[0] = ar * br - ai * bi;
+            a[1] = ar * bi + ai * br;
+        }
+        fft_radix2(&mut left, 1.0);
+    }
+    drop(right);
+    let divisor = size as f64;
+    Some(left.iter().step_by(2).take(len).map(|x| x / divisor).collect())
 }
 
 /// Exact linear convolution modulo 998244353. Nat coefficients are reduced
@@ -566,6 +596,11 @@ pub fn fft2(x: &[f64], rows: u128, cols: u128, inverse: bool) -> Option<Vec<f64>
     if r > crate::float::VEC_MAX || c > crate::float::VEC_MAX { return None; }
     if x.is_empty() { return Some(Vec::new()); }
     let mut a = x.to_vec();
+    #[cfg(dlm_math_compute)]
+    // SAFETY: the dimensions and output length were checked above.
+    if unsafe { dlm_math_cpu_fft2(a.as_mut_ptr(), r, c, inverse.into()) } != 0 {
+        return Some(a);
+    }
     for i in 0..r {
         let row = fft(&a[2 * i * c..2 * (i + 1) * c], inverse)?;
         a[2 * i * c..2 * (i + 1) * c].copy_from_slice(&row);

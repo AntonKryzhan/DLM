@@ -234,7 +234,7 @@ pub const ALGORITHMS: &[Registration] = &[
         target: GpuBatch,
         capabilities: &[Batchable, GpuResident, Deterministic, ValuePreserving],
         numerical_contract: ExactModular,
-        requirements: "compute queue, shaderInt64 and padding within the prime's radix-2 order",
+        requirements: "compute queue with 32-bit integer shaders and padding within the prime's radix-2 order",
         complexity: "n log2(n) for padded length n",
     },
     Registration {
@@ -278,9 +278,16 @@ impl MathPlan {
 
 impl fmt::Display for MathPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let registration = self.registration();
+        self.fmt_with_registration(f, registration.name, registration.requirements)
+    }
+}
+
+impl MathPlan {
+    fn fmt_with_registration(&self, f: &mut fmt::Formatter<'_>, name: &str, requirements: &str) -> fmt::Result {
         let r = self.registration();
         write!(f, "algorithm: {}\ntarget: {}\nnumerical contract: {}\nrequirements: {}\ncomplexity: {}\nwork units: {}",
-            r.name, r.target, r.numerical_contract, r.requirements, r.complexity, self.work_units)?;
+            name, r.target, r.numerical_contract, requirements, r.complexity, self.work_units)?;
         if self.transform_points != 0 {
             write!(f, "\ntransform points: {}", self.transform_points)?;
         }
@@ -300,13 +307,11 @@ pub fn host_avx2() -> bool {
 }
 
 pub fn plan_matmul(rows: usize, inner: usize, columns: usize, avx2: bool) -> MathPlan {
-    let work_units = (rows as u128)
-        .saturating_mul(inner as u128)
-        .saturating_mul(columns as u128);
-    let wide_enough = columns >= config::MATMUL_MIN_COLUMNS && inner >= config::MATMUL_MIN_INNER;
-    let algorithm = if wide_enough && avx2 && work_units >= config::MATMUL_AVX2_WORK as u128 {
+    let work_units = matmul_work(rows, inner, columns);
+    let routes = matmul_routes_for_work(rows, inner, columns, work_units);
+    let algorithm = if avx2 && routes & config::MATMUL_ROUTE_AVX2 != 0 {
         Avx2Matmul
-    } else if wide_enough && work_units >= config::MATMUL_BLOCK_WORK as u128 {
+    } else if routes & config::MATMUL_ROUTE_BLOCKED != 0 {
         BlockedMatmul
     } else {
         ScalarMatmul
@@ -316,6 +321,72 @@ pub fn plan_matmul(rows: usize, inner: usize, columns: usize, avx2: bool) -> Mat
         work_units,
         transform_points: 0,
     }
+}
+
+fn matmul_work(rows: usize, inner: usize, columns: usize) -> u128 {
+    (rows as u128)
+        .saturating_mul(inner as u128)
+        .saturating_mul(columns as u128)
+}
+
+pub(crate) fn matmul_routes(rows: usize, inner: usize, columns: usize) -> usize {
+    matmul_routes_for_work(rows, inner, columns, matmul_work(rows, inner, columns))
+}
+
+fn matmul_routes_for_work(rows: usize, inner: usize, columns: usize, work: u128) -> usize {
+    use config::*;
+    if columns < MATMUL_MIN_COLUMNS || inner < MATMUL_MIN_INNER {
+        return 0;
+    }
+    let mut routes = 0;
+    if work >= MATMUL_AVX2_WORK as u128 {
+        routes |= MATMUL_ROUTE_AVX2;
+    }
+    if work >= MATMUL_BLOCK_WORK as u128 {
+        routes |= MATMUL_ROUTE_BLOCKED;
+    }
+    if rows >= MATMUL_AVX512_MIN_ROWS
+        && inner >= MATMUL_AVX512_MIN_INNER
+        && columns >= MATMUL_AVX512_MIN_COLUMNS
+        && work >= MATMUL_AVX512_WORK as u128
+    {
+        routes |= MATMUL_ROUTE_AVX512;
+    }
+    routes
+}
+
+/// Describes the current host's finite-input CPU path for this shape.
+pub fn plan_host_matmul(rows: usize, inner: usize, columns: usize) -> impl fmt::Display {
+    struct HostPlan(MathPlan, bool);
+    impl fmt::Display for HostPlan {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            if self.1 {
+                self.0.fmt_with_registration(f, "avx512-matmul", "CPU with AVX-512F, finite row-major dense matrices")
+            } else {
+                fmt::Display::fmt(&self.0, f)
+            }
+        }
+    }
+
+    #[cfg(dlm_math_compute)]
+    let (plan, avx512) = {
+        extern "C" {
+            fn dlm_math_cpu_matmul_route(routes: std::ffi::c_uint) -> std::ffi::c_uint;
+        }
+        let work_units = matmul_work(rows, inner, columns);
+        let routes = matmul_routes_for_work(rows, inner, columns, work_units);
+        // SAFETY: there are no pointers and the mask contains only known routes.
+        let route = unsafe { dlm_math_cpu_matmul_route(routes as _) } as usize;
+        let algorithm = match route {
+            config::MATMUL_ROUTE_AVX2 | config::MATMUL_ROUTE_AVX512 => Avx2Matmul,
+            config::MATMUL_ROUTE_BLOCKED => BlockedMatmul,
+            _ => ScalarMatmul,
+        };
+        (MathPlan { algorithm, work_units, transform_points: 0 }, route == config::MATMUL_ROUTE_AVX512)
+    };
+    #[cfg(not(dlm_math_compute))]
+    let (plan, avx512) = (plan_matmul(rows, inner, columns, host_avx2()), false);
+    HostPlan(plan, avx512)
 }
 
 pub fn plan_fourier(points: usize) -> Option<MathPlan> {

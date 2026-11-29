@@ -2,6 +2,7 @@ use dlm_core::{
     build_c_executable, default_c_compiler, emit_c, float, linalg, lower_program,
     math_compute as math, parse_module, spectral, CheckPolicy, Program, Runtime,
 };
+use dlm_core::math_dispatch::vulkan;
 use std::process::Command;
 
 #[test]
@@ -160,9 +161,20 @@ fn compare(result: math::BoundedVector, strict: Vec<f64>, tolerance: f64) {
 }
 
 #[test]
-#[ignore = "requires Vulkan with FP64 and Int64 and DLM_MATH_BACKEND=vulkan"]
+#[ignore = "requires a compute device and DLM_MATH_BACKEND=hardware or vulkan"]
 fn vulkan_compute_backends_execute_with_checked_readback() {
-    let (n, m, k) = (19, 53, 27);
+    let devices = vulkan::compute_devices().unwrap();
+    let selected = std::env::var("DLM_VULKAN_DEVICE")
+        .ok()
+        .map(|index| index.parse::<usize>().unwrap());
+    let hardware = std::env::var("DLM_MATH_BACKEND").as_deref() == Ok("hardware");
+    let fp64 = devices.iter().any(|d| {
+        d.device.compute_queue_family.is_some()
+            && d.device.shader_float64
+            && (!hardware || d.kind.is_physical_gpu())
+            && selected.is_none_or(|index| d.device.index == index)
+    });
+    let (n, m, k) = (37, 53, 35);
     let a: Vec<_> = (0..n * m)
         .map(|i| (i as f64 % 53.0 - 20.25) / 37.0)
         .collect();
@@ -170,15 +182,35 @@ fn vulkan_compute_backends_execute_with_checked_readback() {
         .map(|i| (i as f64 % 71.0 - 25.75) / 63.0)
         .collect();
     let strict = float::matmul(&a, &b, n as u128, m as u128, k as u128).unwrap();
-    for tolerance in [1e-2, 1e-9] {
+    for tolerance in [1e-2, 1e-9].into_iter().filter(|&t| t == 1e-2 || fp64) {
         let y = math::matmul_bounded(&a, &b, n as u128, m as u128, k as u128, tolerance).unwrap();
         compare(y, strict.clone(), tolerance);
+        let exec = vulkan::last_compute_execution().unwrap();
+        assert_eq!(
+            exec.kernel,
+            if tolerance == 1e-2 {
+                "matmul-tile16-fp32"
+            } else {
+                "matmul-tile16-fp64"
+            }
+        );
+        if std::env::var("DLM_VULKAN_MEMORY").as_deref() == Ok("staged") {
+            assert!(exec
+                .memory_paths()
+                .any(|path| path == "staged-device-local"));
+        }
+        if let Some(index) = selected {
+            assert_eq!(exec.device_index, index);
+        }
+        if hardware {
+            assert!(devices[exec.device_index].kind.is_physical_gpu());
+        }
     }
     let input: Vec<_> = (0..256)
         .map(|i| (f64::from(i % 41) - 15.0) / 37.0)
         .collect();
     for inverse in [false, true] {
-        for tolerance in [0.1, 1e-9] {
+        for tolerance in [0.1, 1e-9].into_iter().filter(|&t| t == 0.1 || fp64) {
             compare(
                 math::fft_bounded(&input, inverse, tolerance).unwrap(),
                 spectral::fft(&input, inverse).unwrap(),
@@ -186,21 +218,42 @@ fn vulkan_compute_backends_execute_with_checked_readback() {
             );
         }
     }
-    let (a, b) = (&input[..21], &input[21..56]);
+    let small: Vec<_> = input[..100].iter().map(|v| v / 1024.0).collect();
+    let (a, b) = small.split_at(53);
     compare(
-        math::convolve_bounded(a, b, 1e-6).unwrap(),
+        math::convolve_bounded(a, b, 0.01).unwrap(),
         spectral::convolve(a, b).unwrap(),
-        1e-6,
+        0.01,
+    );
+    assert_eq!(
+        vulkan::last_compute_execution().unwrap().kernel,
+        "vector-fp32"
     );
     let (row, column, value, x) = ([0, 2, 2, 3], [0, 2, 1], [3.0, 2.0, -4.0], [1.0, 5.0, 7.0]);
     compare(
-        math::csr_bounded(&row, &column, &value, &x, 1e-5).unwrap(),
+        math::csr_bounded(&row, &column, &value, &x, 0.001).unwrap(),
         linalg::csr_matvec(&row, &column, &value, &x).unwrap(),
-        1e-5,
+        0.001,
     );
     let a: Vec<_> = (0..257).map(|n| u128::MAX - n * 171).collect();
     let b: Vec<_> = (0..123).map(|n| n * n * 1_003_000_542).collect();
     let (actual, vulkan) = math::ntt_accel(&a, &b).unwrap();
     assert!(vulkan);
     assert_eq!(actual, spectral::ntt_convolve(&a, &b).unwrap());
+    let p = u128::from(dlm_core::math_dispatch::NTT_MODULUS);
+    for (left, right) in [(1, 1), (1, 2), (2, 2), (31, 18), (127, 2), (513, 67)] {
+        let a: Vec<_> = (0..left)
+            .map(|i| [0, 1, p - 1, p, 2 * p - 1, u128::MAX][i % 6])
+            .collect();
+        let b: Vec<_> = (0..right)
+            .map(|i| [p - 1, u128::MAX, 1, 0][i % 4])
+            .collect();
+        let (actual, gpu) = math::ntt_accel(&a, &b).unwrap();
+        assert!(gpu, "{left} × {right}");
+        assert_eq!(actual, spectral::ntt_convolve(&a, &b).unwrap());
+        assert_eq!(
+            vulkan::last_compute_execution().unwrap().kernel,
+            "ntt-montgomery-u32"
+        );
+    }
 }
