@@ -168,6 +168,27 @@ REVIEWED_MATH_UPDATES = {
     ),
 }
 
+# The v0.152.0 CPU/Vulkan patch adds exact, independently reviewed revisions.
+# Previous v0.151.0 digests above remain admissible for their original baselines.
+REVIEWED_CPU_VULKAN_UPDATES = {
+    "crates/dlm_core/src/backend_c_runtime.c": (
+        REVIEWED_SOURCE_UPDATES["crates/dlm_core/src/backend_c_runtime.c"][0],
+        "50242711fcfc67797da7248bee8f0c63f22a6daa6bf0e8b1b19a5caf8c5c2456",
+    ),
+    "crates/dlm_core/src/backend_c.rs": (
+        REVIEWED_MATH_UPDATES["crates/dlm_core/src/backend_c.rs"][0],
+        "357981f2f823db8f3fc511a9b84885d841c32d1524a3ca8b9ab26042565561d4",
+    ),
+    "crates/dlm_core/src/float.rs": (
+        REVIEWED_MATH_UPDATES["crates/dlm_core/src/float.rs"][0],
+        "ba50136a1e6d805f269c750c6945f4645dbddebb40d937c4320261cde6c22e4f",
+    ),
+    "crates/dlm_core/src/spectral.rs": (
+        REVIEWED_MATH_UPDATES["crates/dlm_core/src/spectral.rs"][0],
+        "fc1831008fb34752ac9ef9b1ea656b54716b5a571f02007c0b5bb6500204b8eb",
+    ),
+}
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -249,6 +270,11 @@ def check(root, snapshot):
             if update and expected == update[0] and current_digest == update[1]:
                 reviewed.append({"path": relative, "baseline_sha256": expected, "current_sha256": update[1],
                                  "reason": "v0.151.0 Riemann theorem binding, math dispatch and math compute integration"})
+                continue
+            update = REVIEWED_CPU_VULKAN_UPDATES.get(relative)
+            if update and expected == update[0] and current_digest == update[1]:
+                reviewed.append({"path": relative, "baseline_sha256": expected, "current_sha256": update[1],
+                                 "reason": "v0.152.0 CPU kernel and Vulkan hardware compute integration"})
                 continue
             normalized = path.read_bytes()
             if relative == "crates/dlm_core/src/native/emit.rs":

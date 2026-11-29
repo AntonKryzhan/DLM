@@ -17,12 +17,15 @@ class ReviewedSourceTests(unittest.TestCase):
             protected = json.loads(snapshot.read_text())['protected_files']
             reviewed_paths = (set(compatibility.REVIEWED_SOURCE_UPDATES)
                               | set(compatibility.REVIEWED_NATIVE_S2_UPDATES)
-                              | set(compatibility.REVIEWED_MATH_UPDATES))
+                              | set(compatibility.REVIEWED_MATH_UPDATES)
+                              | set(compatibility.REVIEWED_CPU_VULKAN_UPDATES))
             expected = set(protected) & reviewed_paths
             self.assertEqual({entry['path'] for entry in result['reviewed_source_updates']}, expected)
 
     def test_runtime_exception_rejects_mutations_other_paths_and_other_baselines(self):
         for relative, (old, new, _) in compatibility.REVIEWED_SOURCE_UPDATES.items():
+            if relative in compatibility.REVIEWED_CPU_VULKAN_UPDATES:
+                continue
             with self.subTest(path=relative):
                 self.check_reviewed_source(relative, old, new)
 
@@ -34,7 +37,17 @@ class ReviewedSourceTests(unittest.TestCase):
 
     def test_math_review_rejects_mutations_and_unknown_baselines(self):
         for relative, (old, new) in compatibility.REVIEWED_MATH_UPDATES.items():
+            if relative in compatibility.REVIEWED_CPU_VULKAN_UPDATES:
+                continue
             with self.subTest(path=relative):
+                self.check_reviewed_source(relative, old, new)
+
+    def test_cpu_vulkan_review_rejects_mutations_and_unknown_baselines(self):
+        for relative, (old, new) in compatibility.REVIEWED_CPU_VULKAN_UPDATES.items():
+            with self.subTest(path=relative):
+                previous = (compatibility.REVIEWED_SOURCE_UPDATES.get(relative)
+                            or compatibility.REVIEWED_MATH_UPDATES.get(relative))
+                self.assertEqual(old, previous[0])
                 self.check_reviewed_source(relative, old, new)
 
     def check_reviewed_source(self, reviewed_path, old, new):
