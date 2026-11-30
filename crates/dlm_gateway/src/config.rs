@@ -48,6 +48,7 @@ impl Values {
                             | "ip_client"
                             | "ip_route"
                             | "ip_protocol"
+                            | "vpn_path"
                     ),
                 4,
                 "duplicate configuration field",
@@ -385,6 +386,214 @@ pub fn proxy_client(text: &str, base: &Path) -> Result<crate::proxy::ClientConfi
     let proxy = take_proxy(&mut v, base)?.ok_or(Error::new(4, "proxy_address required"))?;
     v.finish()?;
     Ok(proxy)
+}
+pub fn vpn_client(text: &str, base: &Path) -> Result<crate::vpn::Config> {
+    let mut v = Values::parse(text)?;
+    let proxy = take_proxy(&mut v, base)?.ok_or(Error::new(4, "proxy_address required"))?;
+    let interface = vpn_interface(&mut v, base, 10000)?;
+    v.finish()?;
+    Ok(crate::vpn::Config {
+        proxy,
+        target: interface.target,
+        interface: interface.interface,
+        library: interface.library,
+        create: interface.create,
+        mtu: interface.mtu,
+        keepalive_ms: interface.keepalive_ms,
+    })
+}
+fn vpn_interface(
+    v: &mut Values,
+    base: &Path,
+    keepalive_ms: u32,
+) -> Result<crate::vpn::InterfaceConfig> {
+    let create = match v.optional("vpn_mode").as_deref() {
+        None | Some("create") => true,
+        Some("existing") => false,
+        _ => return Err(Error::new(4, "vpn_mode must be create or existing")),
+    };
+    let library = match v.optional("vpn_library").filter(|p| !p.is_empty()) {
+        Some(p) => std::path::absolute(path(base, p))?
+            .to_string_lossy()
+            .into_owned(),
+        None => String::new(),
+    };
+    let config = crate::vpn::InterfaceConfig {
+        target: v.optional("vpn_target").unwrap_or_else(|| "*,*".into()),
+        interface: v.optional("vpn_interface").unwrap_or_default(),
+        library,
+        create,
+        mtu: v.number("vpn_mtu", 1500)?,
+        keepalive_ms: v.number("vpn_keepalive_ms", keepalive_ms)?,
+    };
+    config.validate()?;
+    Ok(config)
+}
+pub fn vpn_signed_client(text: &str, base: &Path) -> Result<crate::vpn::SignedConfig> {
+    signed_vpn_client(Values::parse(text)?, base)
+}
+fn signed_vpn_client(mut v: Values, base: &Path) -> Result<crate::vpn::SignedConfig> {
+    let interface = vpn_interface(&mut v, base, 1000)?;
+    let retry_ms = v.number("vpn_retry_ms", 500)?;
+    let alternates = v.values.remove("vpn_path").unwrap_or_default();
+    ensure(alternates.len() < 6, 7, "signed VPN path capacity exceeded")?;
+    let primary = client(&remaining(&v), base)?;
+    let mut paths = vec![primary.clone()];
+    for item in alternates {
+        let f: Vec<_> = item.split(',').map(str::trim).collect();
+        ensure(
+            (2..=3).contains(&f.len()),
+            4,
+            "VPN path requires transport,address[,hostname]",
+        )?;
+        let mut path = primary.clone();
+        path.kind = Kind::parse(f[0])?;
+        path.gateway = f[1]
+            .parse()
+            .map_err(|_| Error::new(4, "invalid VPN path address"))?;
+        if let Some(hostname) = f.get(2) {
+            ensure(!hostname.is_empty(), 4, "empty VPN path hostname")?;
+            path.hostname = (*hostname).into();
+        }
+        ensure(
+            paths
+                .iter()
+                .all(|p| p.gateway != path.gateway || p.kind != path.kind),
+            4,
+            "duplicate VPN path",
+        )?;
+        paths.push(path);
+    }
+    let config = crate::vpn::SignedConfig {
+        interface,
+        paths,
+        retry_ms,
+    };
+    config.validate()?;
+    Ok(config)
+}
+pub fn open_vpn(text: &str, base: &Path) -> Result<crate::vpn::Vpn> {
+    let mut values = Values::parse(text)?;
+    if values.values.contains_key("gateway") {
+        let mode = values.optional("vpn_system");
+        let dns = values.optional("vpn_dns");
+        let config = signed_vpn_client(values, base)?;
+        if let Some(mode) = mode {
+            let mode = match mode.as_str() {
+                "full" => crate::vpn::SystemMode::Full,
+                "split" => crate::vpn::SystemMode::Split,
+                _ => return Err(Error::new(4, "vpn_system must be full or split")),
+            };
+            let dns = dns.as_deref().map_or(Ok(Vec::new()), |dns| {
+                dns.split(',')
+                    .map(|ip| {
+                        ip.trim()
+                            .parse()
+                            .map_err(|_| Error::new(4, "invalid VPN DNS address"))
+                    })
+                    .collect()
+            })?;
+            crate::vpn::Vpn::connect_managed(&config, &crate::vpn::SystemConfig { mode, dns })
+        } else {
+            ensure(dns.is_none(), 4, "vpn_dns requires vpn_system")?;
+            crate::vpn::Vpn::connect_signed(&config)
+        }
+    } else {
+        crate::vpn::Vpn::connect(&vpn_client(text, base)?)
+    }
+}
+pub fn vpn_server(text: &str, base: &Path) -> Result<crate::vpn_server::Config> {
+    use crate::vpn_server::{Config, ListenConfig};
+    let mut v = Values::parse(text)?;
+    let bind = v
+        .required("listen")?
+        .parse()
+        .map_err(|_| Error::new(4, "invalid VPN listener address"))?;
+    let advertise = v
+        .optional("advertise")
+        .map(|value| {
+            value
+                .parse()
+                .map_err(|_| Error::new(4, "invalid advertised VPN address"))
+        })
+        .transpose()?;
+    let mut listeners = vec![ListenConfig {
+        bind,
+        advertise,
+        kind: Kind::parse(&v.required("transport")?)?,
+    }];
+    for entry in v.values.remove("listen_alternate").unwrap_or_default() {
+        let f: Vec<_> = entry.split(',').map(str::trim).collect();
+        ensure(
+            (2..=3).contains(&f.len()) && listeners.len() < 6,
+            4,
+            "alternate VPN listener requires transport,address[,advertise]",
+        )?;
+        listeners.push(ListenConfig {
+            kind: Kind::parse(f[0])?,
+            bind: f[1]
+                .parse()
+                .map_err(|_| Error::new(4, "invalid alternate VPN listener address"))?,
+            advertise: f
+                .get(2)
+                .map(|a| {
+                    a.parse()
+                        .map_err(|_| Error::new(4, "invalid alternate advertised VPN address"))
+                })
+                .transpose()?,
+        });
+    }
+    let mut limits = crate::policy::Limits::default();
+    limits.sessions = v.number("max_sessions", limits.sessions)?;
+    limits.handshakes = v.number("max_handshakes", limits.handshakes.min(limits.sessions))?;
+    limits.per_client = 1;
+    limits.handshake_ms = v.number("handshake_ms", limits.handshake_ms)?;
+    limits.idle_ms = v.number("idle_ms", limits.idle_ms)?;
+    limits.request_ms = v.number("request_ms", limits.request_ms)?;
+    limits.session_bytes = v.number("session_bytes", limits.session_bytes)?;
+    limits.bytes_per_second = v.number("bytes_per_second", limits.bytes_per_second)?;
+    let routes = v
+        .values
+        .remove("ip_route")
+        .unwrap_or_default()
+        .iter()
+        .map(|n| crate::proxy::Network::parse(n))
+        .collect::<Result<Vec<_>>>()?;
+    let protocols = v
+        .values
+        .remove("ip_protocol")
+        .unwrap_or_default()
+        .iter()
+        .map(|p| {
+            p.parse::<u8>()
+                .map_err(|_| Error::new(4, "IP protocol must be 0..255"))
+        })
+        .collect::<Result<_>>()?;
+    let config = Config {
+        listeners,
+        routes,
+        protocols,
+        limits,
+        identity: path(base, v.required("identity")?),
+        certificate: path(base, v.required("certificate")?)
+            .to_string_lossy()
+            .into_owned(),
+        key: path(base, v.required("key")?)
+            .to_string_lossy()
+            .into_owned(),
+        interface: v.required("ip_interface")?,
+        library: match v.optional("ip_library").filter(|p| !p.is_empty()) {
+            Some(p) => std::path::absolute(path(base, p))?
+                .to_string_lossy()
+                .into_owned(),
+            None => String::new(),
+        },
+        access: path(base, v.required("vpn_access")?),
+        mtu: v.number("vpn_mtu", 1500)?,
+    };
+    v.finish()?;
+    config.validate()?;
+    Ok(config)
 }
 pub fn proxy_server(text: &str, base: &Path) -> Result<crate::proxy::ServerConfig> {
     let mut v = Values::parse(text)?;

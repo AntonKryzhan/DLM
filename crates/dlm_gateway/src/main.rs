@@ -74,6 +74,14 @@ fn run(command: &str, args: &[String]) -> Result<()> {
     let mut options = Options::parse(args)?;
     match command {
         "proxy-serve" | "proxy-exchange" => return proxy_command(command, &mut options),
+        "vpn-up" => return vpn_up(&mut options),
+        "vpn-serve" => return vpn_serve(&mut options),
+        "vpn-down" => {
+            options.finish()?;
+            let recovered = dlm_gateway::vpn::recover_system()?;
+            println!("{{\"status\":\"stopped\",\"recovered\":{recovered}}}");
+            Ok(())
+        }
         "capabilities" => {
             options.finish()?;
             println!("{}", dlm_gateway::proxy::capabilities());
@@ -406,6 +414,106 @@ fn configured_client(text: &str, base: &Path) -> Result<Client> {
     let (c, p) = config::client_with_proxy(text, base)?;
     Client::connect_with_proxy(&c, None, p.as_ref())
 }
+fn vpn_duration(options: &mut Options) -> Result<Option<Duration>> {
+    options
+        .optional("duration")
+        .map(|v| {
+            v.parse::<u64>()
+                .map_err(|_| Error::new(4, "invalid VPN run duration"))
+        })
+        .transpose()
+        .map(|duration| duration.map(Duration::from_secs))
+}
+fn vpn_up(options: &mut Options) -> Result<()> {
+    let path = PathBuf::from(options.take("config")?);
+    let duration = vpn_duration(options)?;
+    options.finish()?;
+    let (text, base) = configuration(&path)?;
+    let mut vpn = config::open_vpn(&text, &base)?;
+    let name = vpn.name().replace('\\', "\\\\").replace('"', "\\\"");
+    let assignments = vpn.assignments()
+        .iter()
+        .map(|n| format!("\"{}/{}\"", n.address, n.prefix))
+        .collect::<Vec<_>>()
+        .join(",");
+    println!(
+        "{{\"status\":\"READY\",\"interface\":\"{name}\",\"mtu\":{},\"assignments\":[{assignments}]}}",
+        vpn.statistics().mtu
+    );
+    let started = std::time::Instant::now();
+    let result = loop {
+        if dlm_gateway::interrupted() || duration.is_some_and(|d| started.elapsed() >= d) {
+            break Ok(());
+        }
+        if let Err(error) = vpn.poll(20) {
+            break Err(error);
+        }
+    };
+    let stats = vpn.statistics();
+    let link = vpn.transport_statistics();
+    let managed = vpn.has_system_policy();
+    let cleanup = if result.is_ok() {
+        vpn.shutdown()
+    } else {
+        Ok(())
+    };
+    let status = if managed && (result.is_err() || cleanup.is_err()) {
+        "guard-retained"
+    } else {
+        "stopped"
+    };
+    drop(vpn);
+    println!(
+        "{{\"status\":\"{status}\",\"outgoing\":{},\"incoming\":{},\"sent_bytes\":{},\"received_bytes\":{},\"rejected_outgoing\":{},\"rejected_incoming\":{},\"blocked_outgoing\":{},\"blocked_incoming\":{},\"pending\":{},\"tunnel_status\":{},\"system\":{},\"transport\":{},\"reconnects\":{},\"discarded\":{}}}",
+        stats.outgoing,
+        stats.incoming,
+        stats.sent_bytes,
+        stats.received_bytes,
+        stats.rejected_outgoing,
+        stats.rejected_incoming,
+        stats.blocked_outgoing,
+        stats.blocked_incoming,
+        stats.pending,
+        stats.status,
+        stats.system,
+        link.transport,
+        link.reconnects,
+        link.discarded,
+    );
+    result.and(cleanup)
+}
+fn vpn_serve(options: &mut Options) -> Result<()> {
+    let path = PathBuf::from(options.take("config")?);
+    let duration = vpn_duration(options)?;
+    options.finish()?;
+    let (text, base) = configuration(&path)?;
+    let mut server = dlm_gateway::vpn_server::Server::start(config::vpn_server(&text, &base)?)?;
+    let addresses: Vec<_> = server
+        .addresses()
+        .iter()
+        .map(|(address, kind)| {
+            format!(
+                "{{\"address\":\"{address}\",\"transport\":\"{}\"}}",
+                kind.name()
+            )
+        })
+        .collect();
+    println!(
+        "{{\"status\":\"READY\",\"listeners\":[{}]}}",
+        addresses.join(",")
+    );
+    let started = std::time::Instant::now();
+    while !dlm_gateway::interrupted() && duration.is_none_or(|d| started.elapsed() < d) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    server.shutdown();
+    let s = server.statistics()?;
+    println!(
+        "{{\"status\":\"stopped\",\"accepted\":{},\"authenticated\":{},\"denied\":{},\"incoming\":{},\"outgoing\":{},\"dropped\":{},\"revoked\":{},\"failed\":{},\"policy_errors\":{}}}",
+        s.accepted, s.authenticated, s.denied, s.incoming, s.outgoing, s.dropped, s.revoked, s.failed, s.policy_errors,
+    );
+    Ok(())
+}
 fn proxy_command(command: &str, options: &mut Options) -> Result<()> {
     let path = PathBuf::from(options.take("config")?);
     let (text, base) = configuration(&path)?;
@@ -489,6 +597,8 @@ fn main() {
     }
     if args.len() < 2 || matches!(args[1].as_str(), "help" | "--help" | "-h") {
         println!("dlm-net keygen|rotate|identity --identity FILE\ndlm-net journal-keygen|descriptor --output FILE\ndlm-net serve --config FILE [--duration SECONDS]\ndlm-net exchange --config FILE --protocol tcp|udp --target HOST:PORT --input FILE --output FILE\ndlm-net enqueue --outbox DIR --key FILE --peer ROOT_HEX --input FILE [--message-id HEX] [--ttl SECONDS]\ndlm-net flush --config FILE --outbox DIR --key FILE\ndlm-net fetch --config FILE --message-id HEX --output FILE\ndlm-net consume --config FILE --message-id HEX\nServer configuration keys: listen, advertise, transport, identity, certificate, key, locator_output, allow_client (ROOT_HEX[@MIN_EPOCH], repeatable), allow_target (tcp|udp,CIDR,PORT[-PORT], repeatable), allow_private, max_sessions, max_client_sessions, max_handshakes, max_streams, max_pending, handshake_ms, idle_ms, request_ms, session_bytes, bytes_per_second, spool, spool_key.\nClient configuration keys: gateway, hostname, ca, transport, identity, peer, locator, minimum_epoch, minimum_minor, maximum_minor, timeout_ms.\nAdditional commands: pool-status --config FILE; pool-upload --config FILE --input FILE --descriptor FILE [--message-id HEX] [--stream N] [--ttl SECONDS]; pool-download --config FILE --descriptor FILE --output FILE; pool-consume --config FILE --descriptor FILE; pool-queue --config OUTBOX_FILE --input FILE --descriptor FILE [--message-id HEX] [--stream N] [--ttl SECONDS]; pool-flush --config POOL_FILE --outbox-config OUTBOX_FILE; continuity-model --output FILE. Pool path entries: transport,address,source-or-*,interface,ISP,egress,access,cost. Pool keys: path (repeatable), probe_ms, path_max_age_ms, min_hold_ms, hysteresis_percent, circuit_ms, fec_threshold_ppm, fec_budget_per_mille, delivery_window, trust_cache plus client keys. Outbox keys: directory,key,peer. Server supports listen_alternate=transport,address[,advertise]. Transports: tls, quic-stream, quic-datagram, websocket, https-connect. HTTP adapters use HTTP/1.1; HTTP/2, HTTP/3 and TURN are unsupported. Proxy commands: capabilities; proxy-keygen --output FILE; proxy-serve --config FILE [--duration SECONDS]; proxy-exchange --config FILE --protocol tcp|udp|ip --target HOST:PORT|CIDR,PROTOCOL --input FILE --output FILE. Proxy client keys: proxy_address, proxy_hostname, proxy_ca, proxy_token, proxy_timeout_ms, proxy_http_version. Proxy server keys: listen, certificate, key, token, allow_private, allow_target, max_sessions, max_handshakes, handshake_ms, idle_ms, session_bytes, bytes_per_second, request_ms, ip_interface, ip_library, ip_client, ip_route, ip_protocol. Pool proxy_paths selects zero-based path indices. Forwarded bytes and remote durable commit are distinct outcomes.");
+        println!("dlm-net vpn-up|vpn-serve --config FILE [--duration SECONDS]\nVPN interface keys: vpn_mode (create|existing), vpn_interface, vpn_library, vpn_mtu, vpn_target (CIDR-or-*,PROTOCOL-or-*), vpn_keepalive_ms. vpn-up accepts the proxy client keys or signed gateway client keys with vpn_path (transport,address[,hostname], repeatable) and vpn_retry_ms. vpn-serve keys: listen, advertise, transport, listen_alternate, identity, certificate, key, vpn_access (FILE with ROOT_HEX[@MIN_EPOCH],HOST_CIDR[,HOST_CIDR] lines), ip_interface, ip_library, ip_route, ip_protocol, vpn_mtu, max_sessions, max_handshakes, handshake_ms, idle_ms, request_ms, session_bytes, bytes_per_second.");
+        println!("Linux signed VPN options: vpn_system=full|split, vpn_interface=NAME, vpn_dns=IP[,IP]. Recover retained policy with dlm-net vpn-down.");
         return;
     }
     dlm_gateway::install_signal_handlers();

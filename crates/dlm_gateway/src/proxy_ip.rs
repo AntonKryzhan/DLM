@@ -1,5 +1,9 @@
 use crate::{capsule, ensure, ffi, Error, Result};
-use std::{collections::BTreeSet, net::IpAddr, ptr::NonNull};
+use std::{
+    collections::BTreeSet,
+    net::{IpAddr, SocketAddr},
+    ptr::NonNull,
+};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Network {
     pub address: IpAddr,
@@ -119,26 +123,13 @@ impl IpConfig {
         )
     }
     pub(crate) fn permits(&self, bytes: &[u8], client: bool, scope: &Scope) -> Result<()> {
-        let (source, destination, protocol) = packet(bytes)?;
-        let (assigned, target) = if client {
-            (source, destination)
-        } else {
-            (destination, source)
-        };
-        ensure(
-            self.clients.iter().any(|p| p.contains(assigned))
-                && self.routes.iter().any(|p| p.contains(target))
-                && (self.protocols.is_empty()
-                    || self.protocols.contains(&0)
-                    || self.protocols.contains(&protocol)
-                    || protocol == 1
-                    || protocol == 58)
-                && scope.target.as_ref().is_none_or(|p| p.contains(target))
-                && scope
-                    .protocol
-                    .is_none_or(|p| p == protocol || protocol == 1 || protocol == 58),
-            16,
-            "IP packet source, route or protocol denied",
+        permits(
+            &self.clients,
+            &self.routes,
+            &self.protocols,
+            bytes,
+            client,
+            scope,
         )
     }
     pub(crate) fn assignment(&self, requests: &[(u64, Network)]) -> Result<Vec<u8>> {
@@ -209,7 +200,37 @@ impl IpConfig {
         capsule::encode(3, &out)
     }
 }
-#[derive(Default)]
+pub(crate) fn permits(
+    clients: &[Network],
+    routes: &[Network],
+    protocols: &BTreeSet<u8>,
+    bytes: &[u8],
+    client: bool,
+    scope: &Scope,
+) -> Result<()> {
+    let (source, destination, protocol) = packet(bytes)?;
+    let (assigned, target) = if client {
+        (source, destination)
+    } else {
+        (destination, source)
+    };
+    ensure(
+        clients.iter().any(|p| p.contains(assigned))
+            && routes.iter().any(|p| p.contains(target))
+            && (protocols.is_empty()
+                || protocols.contains(&0)
+                || protocols.contains(&protocol)
+                || protocol == 1
+                || protocol == 58)
+            && scope.target.as_ref().is_none_or(|p| p.contains(target))
+            && scope
+                .protocol
+                .is_none_or(|p| p == protocol || protocol == 1 || protocol == 58),
+        16,
+        "IP packet source, route or protocol denied",
+    )
+}
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Scope {
     pub target: Option<Network>,
     pub protocol: Option<u8>,
@@ -351,12 +372,46 @@ pub(crate) fn packet(bytes: &[u8]) -> Result<(IpAddr, IpAddr, u8)> {
             bytes[9],
         ))
     } else {
-        ensure(bytes[6] != 43, 16, "IPv6 source routing denied")?;
+        check_ipv6_extensions(bytes)?;
         Ok((
             <[u8; 16]>::try_from(&bytes[8..24]).unwrap().into(),
             <[u8; 16]>::try_from(&bytes[24..40]).unwrap().into(),
             bytes[6],
         ))
+    }
+}
+fn check_ipv6_extensions(bytes: &[u8]) -> Result<()> {
+    let mut protocol = bytes[6];
+    let mut offset = 40;
+    let mut fragmented = false;
+    loop {
+        let header = match protocol {
+            43 => return Err(Error::new(16, "IPv6 source routing denied")),
+            0 | 44 | 51 | 60 => bytes
+                .get(offset..offset + 2)
+                .ok_or(Error::new(11, "truncated IPv6 extension header"))?,
+            _ => return Ok(()),
+        };
+        let size = match protocol {
+            44 => 8,
+            51 => (usize::from(header[1]) + 2) * 4,
+            _ => (usize::from(header[1]) + 1) * 8,
+        };
+        ensure(
+            offset + size <= bytes.len(),
+            11,
+            "invalid IPv6 extension length",
+        )?;
+        if protocol == 44 {
+            ensure(!fragmented, 11, "repeated IPv6 fragment header")?;
+            fragmented = true;
+            let fragment = u16::from_be_bytes([bytes[offset + 2], bytes[offset + 3]]);
+            if fragment & 0xfff8 != 0 {
+                return ensure(header[0] != 43, 16, "IPv6 source routing denied");
+            }
+        }
+        protocol = header[0];
+        offset += size;
     }
 }
 pub(crate) struct Device {
@@ -370,27 +425,78 @@ impl Drop for Device {
     }
 }
 impl Device {
+    fn from_opened(p: ffi::Opened) -> Result<Self> {
+        Ok(Self {
+            raw: NonNull::new(p.checked()?).unwrap(),
+            buffer: vec![0; 65535],
+        })
+    }
     pub fn open(config: &IpConfig) -> Result<Self> {
         config.validate()?;
-        let p = unsafe {
-            ffi::dgn_ip_open(
+        Self::open_existing(&config.interface, &config.library)
+    }
+    pub(crate) fn open_existing(name: &str, library: &str) -> Result<Self> {
+        Self::from_opened(unsafe { ffi::dgn_ip_open(ffi::Text::of(name), ffi::Text::of(library)) })
+    }
+    pub(crate) fn open_vpn(
+        config: &crate::vpn::InterfaceConfig,
+        assignments: &[Network],
+    ) -> Result<Self> {
+        let mut tun = ffi::TunConfig {
+            kind: 1,
+            mode: if config.create { 1 } else { 2 },
+            mtu: config.mtu,
+            max_packet: 65535,
+            ring_capacity: 4194304,
+            memory: 1048576,
+            configure: config.create,
+            ..Default::default()
+        };
+        for grant in assignments {
+            if grant.address.is_ipv6() {
+                ensure(tun.mtu >= 1280, 4, "IPv6 VPN MTU must be at least 1280")?;
+            }
+            if !config.create {
+                continue;
+            }
+            let (slot, prefix) = if grant.address.is_ipv4() {
+                (&mut tun.ipv4, &mut tun.ipv4_prefix)
+            } else {
+                (&mut tun.ipv6, &mut tun.ipv6_prefix)
+            };
+            let host_prefix = if grant.address.is_ipv4() { 32 } else { 128 };
+            ensure(
+                slot.family == 0
+                    && grant.prefix == host_prefix
+                    && !grant.address.is_unspecified()
+                    && !grant.address.is_loopback()
+                    && !grant.address.is_multicast()
+                    && grant.address != std::net::Ipv4Addr::BROADCAST,
+                16,
+                "VPN create mode requires a single unicast host assignment per IP family",
+            )?;
+            *slot = ffi::Address::from(SocketAddr::new(grant.address, 0));
+            *prefix = u32::from(grant.prefix);
+        }
+        Self::from_opened(unsafe {
+            ffi::dlm_tun_open(
+                ffi::dlm_tun_permission(if config.create { 3 } else { 1 }),
                 ffi::Text::of(&config.interface),
                 ffi::Text::of(&config.library),
+                tun,
             )
-        }
-        .checked()?;
-        Ok(Self {
-            raw: NonNull::new(p).unwrap(),
-            buffer: vec![0; 65535],
         })
     }
     #[cfg(all(test, unix))]
     pub fn adopt(fd: i64) -> Result<Self> {
-        let p = unsafe { ffi::dgn_ip_adopt(fd) }.checked()?;
-        Ok(Self {
-            raw: NonNull::new(p).unwrap(),
-            buffer: vec![0; 65535],
-        })
+        Self::from_opened(unsafe { ffi::dgn_ip_adopt(fd) })
+    }
+    pub fn name(&self) -> Result<String> {
+        let mut out = [0; 64];
+        let n = unsafe { ffi::dlm_tun_name(self.raw.as_ptr(), out.as_mut_ptr(), out.len()) }
+            .checked()?;
+        String::from_utf8(out[..n].to_vec())
+            .map_err(|_| Error::new(11, "invalid VPN interface name"))
     }
     pub fn send(&mut self, bytes: &[u8]) -> Result<bool> {
         let r = unsafe { ffi::dgn_ip_send(self.raw.as_ptr(), bytes.as_ptr(), bytes.len()) };
@@ -411,7 +517,16 @@ impl Device {
         if p.status == 1 {
             return Ok(None);
         }
-        ensure(p.status == 0, p.status, "IP device receive failed")?;
+        if p.status != 0 {
+            if matches!(p.status, 7 | 11) {
+                unsafe { ffi::dlm_tun_discard(self.raw.as_ptr()) };
+            }
+            return Err(Error {
+                code: p.status,
+                system: p.system,
+                message: "IP device receive failed",
+            });
+        }
         Ok(Some(self.buffer[..p.copied].to_vec()))
     }
 }

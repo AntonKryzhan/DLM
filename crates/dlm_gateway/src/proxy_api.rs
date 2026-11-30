@@ -6,6 +6,8 @@ use std::sync::{
 const PROXY: u64 = 0x4450524f58593031;
 const PROXY_SERVER: u64 = 0x4450525853525631;
 const CANCEL: u64 = 0x44505258434e4331;
+const VPN: u64 = 0x444c4e56504e3031;
+const VPN_SERVER: u64 = 0x4456504e53525631;
 struct Proxy {
     magic: u64,
     tunnel: crate::proxy::Tunnel,
@@ -18,6 +20,16 @@ struct ProxyServer {
 struct Cancel {
     magic: u64,
     flag: Arc<AtomicBool>,
+}
+#[repr(C)]
+struct VpnHandle {
+    magic: u64,
+    vpn: crate::vpn::Vpn,
+}
+#[repr(C)]
+struct VpnServerHandle {
+    magic: u64,
+    server: crate::vpn_server::Server,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -45,6 +57,22 @@ unsafe fn proxy_server<'a>(p: *mut c_void) -> Result<&'a ProxyServer> {
     let v = &*p.cast::<ProxyServer>();
     ensure(v.magic == PROXY_SERVER, 4, "invalid proxy server handle")?;
     Ok(v)
+}
+unsafe fn vpn_handle<'a>(p: *mut c_void) -> Result<&'a mut VpnHandle> {
+    ensure(!p.is_null(), 4, "null VPN handle")?;
+    let value = p.cast::<VpnHandle>();
+    ensure(ptr::addr_of!((*value).magic).read() == VPN, 4, "invalid VPN handle")?;
+    Ok(&mut *value)
+}
+unsafe fn vpn_server_handle<'a>(p: *mut c_void) -> Result<&'a VpnServerHandle> {
+    ensure(!p.is_null(), 4, "null VPN server handle")?;
+    let value = p.cast::<VpnServerHandle>();
+    ensure(
+        ptr::addr_of!((*value).magic).read() == VPN_SERVER,
+        4,
+        "invalid VPN server handle",
+    )?;
+    Ok(&*value)
 }
 unsafe fn retained(value: &mut Proxy, out: *mut u8, capacity: usize) -> Result<Transfer> {
     output_valid(out, capacity)?;
@@ -197,6 +225,129 @@ pub unsafe extern "C" fn dln_gateway_proxy_server_close(p: *mut c_void) {
         drop(Box::from_raw(p.cast::<ProxyServer>()));
         Ok(())
     });
+}
+#[no_mangle]
+pub unsafe extern "C" fn dln_gateway_vpn_open(config: *const u8, count: usize) -> Opened {
+    opened(guarded(|| {
+        let vpn = config::open_vpn(text(config, count, 65536)?, Path::new("."))?;
+        Ok(Box::into_raw(Box::new(VpnHandle { magic: VPN, vpn })).cast())
+    }))
+}
+#[no_mangle]
+pub unsafe extern "C" fn dln_gateway_vpn_close(p: *mut c_void) {
+    let _ = guarded(|| {
+        vpn_handle(p)?.magic = 0;
+        drop(Box::from_raw(p.cast::<VpnHandle>()));
+        Ok(())
+    });
+}
+#[no_mangle]
+pub unsafe extern "C" fn dln_gateway_vpn_poll(p: *mut c_void, timeout_ms: u32) -> Io {
+    io(guarded(|| vpn_handle(p)?.vpn.poll(timeout_ms)))
+}
+#[no_mangle]
+pub unsafe extern "C" fn dln_gateway_vpn_stop(p: *mut c_void) -> Io {
+    io(guarded(|| {
+        vpn_handle(p)?.vpn.shutdown()?;
+        Ok(0)
+    }))
+}
+#[no_mangle]
+pub unsafe extern "C" fn dln_gateway_vpn_statistics(p: *mut c_void) -> crate::vpn::Statistics {
+    match guarded(|| Ok(vpn_handle(p)?.vpn.statistics())) {
+        Ok(stats) => stats,
+        Err(e) => crate::vpn::Statistics {
+            status: e.code,
+            system: e.system,
+            ..Default::default()
+        },
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn dln_gateway_vpn_interface(
+    p: *mut c_void,
+    out: *mut u8,
+    capacity: usize,
+) -> Io {
+    io(guarded(|| {
+        output_valid(out, capacity)?;
+        let name = vpn_handle(p)?.vpn.name().as_bytes();
+        ensure(capacity >= name.len(), 10, "VPN interface output too short")?;
+        if !name.is_empty() {
+            ptr::copy_nonoverlapping(name.as_ptr(), out, name.len());
+        }
+        Ok(name.len())
+    }))
+}
+#[no_mangle]
+pub unsafe extern "C" fn dln_gateway_vpn_transport(
+    p: *mut c_void,
+) -> crate::vpn::TransportStatistics {
+    match guarded(|| Ok(vpn_handle(p)?.vpn.transport_statistics())) {
+        Ok(value) => value,
+        Err(e) => crate::vpn::TransportStatistics {
+            status: e.code,
+            system: e.system,
+            ..Default::default()
+        },
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn dln_gateway_vpn_server_open(config: *const u8, count: usize) -> Opened {
+    opened(guarded(|| {
+        let config = config::vpn_server(text(config, count, 65536)?, Path::new("."))?;
+        let server = crate::vpn_server::Server::start(config)?;
+        Ok(Box::into_raw(Box::new(VpnServerHandle {
+            magic: VPN_SERVER,
+            server,
+        }))
+        .cast())
+    }))
+}
+#[no_mangle]
+pub unsafe extern "C" fn dln_gateway_vpn_server_close(p: *mut c_void) {
+    let _ = guarded(|| {
+        vpn_server_handle(p)?;
+        drop(Box::from_raw(p.cast::<VpnServerHandle>()));
+        Ok(())
+    });
+}
+#[no_mangle]
+pub unsafe extern "C" fn dln_gateway_vpn_server_statistics(
+    p: *mut c_void,
+) -> crate::vpn_server::Statistics {
+    match guarded(|| vpn_server_handle(p)?.server.statistics()) {
+        Ok(value) => value,
+        Err(e) => crate::vpn_server::Statistics {
+            status: e.code,
+            system: e.system,
+            ..Default::default()
+        },
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn dln_gateway_vpn_server_address(
+    p: *mut c_void,
+    index: usize,
+    out: *mut u8,
+    capacity: usize,
+) -> Io {
+    io(guarded(|| {
+        output_valid(out, capacity)?;
+        let (address, kind) = vpn_server_handle(p)?
+            .server
+            .addresses()
+            .get(index)
+            .ok_or(Error::new(4, "VPN server listener index out of bounds"))?;
+        let text = format!("{},{address}", kind.name());
+        ensure(
+            capacity >= text.len(),
+            10,
+            "VPN server address output too short",
+        )?;
+        ptr::copy_nonoverlapping(text.as_ptr(), out, text.len());
+        Ok(text.len())
+    }))
 }
 #[no_mangle]
 pub unsafe extern "C" fn dln_gateway_proxy_server_stop(p: *mut c_void) -> Io {

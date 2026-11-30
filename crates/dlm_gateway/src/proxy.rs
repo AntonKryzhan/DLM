@@ -242,7 +242,13 @@ pub struct Tunnel {
     pub assignments: Vec<Network>,
     pub routes: Vec<u8>,
     packet_pending: Option<Vec<u8>>,
-    requested_protocol: Option<u8>,
+    requested_scope: Scope,
+}
+pub(crate) enum IpRead {
+    Idle,
+    Progress,
+    Rejected,
+    Packet(Vec<u8>),
 }
 impl Tunnel {
     pub fn connect(
@@ -271,6 +277,7 @@ impl Tunnel {
         let authority = host(config);
         http_carrier::authority(&authority)?;
         let auth = std::str::from_utf8(&secret.0).unwrap();
+        let mut requested_scope = Scope::default();
         let request = if mode == Mode::Tcp {
             http_carrier::authority(target)?;
             format!("CONNECT {target} HTTP/1.1\r\nHost: {authority}\r\nProxy-Authorization: {auth}\r\n\r\n")
@@ -282,8 +289,9 @@ impl Tunnel {
                     4,
                     "IP target requires prefix-or-*,protocol-or-*",
                 ))?;
-                Scope::parse(&capsule::percent_encode(s), p)?;
-                format!("/.well-known/masque/ip/{}/{p}/", capsule::percent_encode(s))
+                let scope = capsule::percent_encode(s);
+                requested_scope = Scope::parse(&scope, p)?;
+                format!("/.well-known/masque/ip/{scope}/{p}/")
             };
             let name = if mode == Mode::Udp {
                 "connect-udp"
@@ -329,19 +337,7 @@ impl Tunnel {
             assignments: Vec::new(),
             routes: Vec::new(),
             packet_pending: None,
-            requested_protocol: if mode == Mode::Ip {
-                let (_, p) = target.rsplit_once(',').unwrap();
-                if p == "*" {
-                    None
-                } else {
-                    Some(
-                        p.parse()
-                            .map_err(|_| Error::new(4, "invalid IP protocol scope"))?,
-                    )
-                }
-            } else {
-                None
-            },
+            requested_scope,
         };
         if mode == Mode::Ip {
             let mut have_routes = false;
@@ -397,23 +393,10 @@ impl Tunnel {
         let wire = if self.mode == Mode::Tcp {
             ensure(bytes.len() <= 65535, 7, "proxy stream write limit")?;
             bytes.to_vec()
+        } else if self.mode == Mode::Ip {
+            self.ip_wire(bytes)?
         } else {
-            ensure(
-                bytes.len() <= if self.mode == Mode::Udp { 65527 } else { 65535 },
-                7,
-                "proxy packet exceeds transport limit",
-            )?;
-            if self.mode == Mode::Ip {
-                let (s, d, p) = proxy_ip::packet(bytes)?;
-                ensure(
-                    self.requested_protocol
-                        .is_none_or(|v| v == p || p == 1 || p == 58)
-                        && self.assignments.iter().any(|n| n.contains(s))
-                        && proxy_ip::route_permits(&self.routes, d, p)?,
-                    16,
-                    "IP source or destination outside tunnel grants",
-                )?;
-            }
+            ensure(bytes.len() <= 65527, 7, "proxy packet exceeds transport limit")?;
             capsule::data(bytes)?
         };
         let result = self
@@ -424,6 +407,115 @@ impl Tunnel {
             self.closed = true;
         }
         result
+    }
+    fn validate_ip(&self, bytes: &[u8], outgoing: bool) -> Result<()> {
+        let (source, destination, protocol) = proxy_ip::packet(bytes)?;
+        let (assigned, remote, message) = if outgoing {
+            (source, destination, "IP source or destination outside tunnel grants")
+        } else {
+            (destination, source, "IP reply outside assigned addresses or route grants")
+        };
+        ensure(
+            self.requested_scope.protocol
+                .is_none_or(|p| p == protocol || protocol == 1 || protocol == 58)
+                && self.requested_scope.target.as_ref()
+                    .is_none_or(|n| n.contains(remote))
+                && self.assignments.iter().any(|n| n.contains(assigned))
+                && proxy_ip::route_permits(&self.routes, remote, protocol)?,
+            16,
+            message,
+        )
+    }
+    pub(crate) fn ip_wire(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        ensure(bytes.len() <= 65535, 7, "proxy packet exceeds transport limit")?;
+        self.validate_ip(bytes, true)?;
+        capsule::data(bytes)
+    }
+    pub(crate) fn poll_ip_write(&mut self, bytes: &[u8]) -> Result<usize> {
+        ensure(!self.closed, 2, "proxy tunnel closed")?;
+        ensure(!self.stop.load(Ordering::Acquire), 9, "proxy tunnel cancelled")?;
+        let tls = self.channel.tls_mut()?;
+        let result = unsafe { ffi::dgn_tls_write(tls.raw.as_ptr(), bytes.as_ptr(), bytes.len()) };
+        if result.status == 1 {
+            return Ok(0);
+        }
+        let written = result.checked()?;
+        ensure(written > 0 && written <= bytes.len(), 11, "HTTP write count invalid")?;
+        Ok(written)
+    }
+    fn process_capsule(
+        &mut self,
+        kind: u64,
+        body: Vec<u8>,
+        update_grants: bool,
+    ) -> Result<Option<Vec<u8>>> {
+        match kind {
+            0 => {
+                let Some(data) = capsule::datagram(&body)? else {
+                    return Ok(None);
+                };
+                ensure(
+                    data.len() <= if self.mode == Mode::Udp { 65527 } else { 65535 },
+                    7,
+                    "oversized proxy datagram",
+                )?;
+                if self.mode == Mode::Ip {
+                    self.validate_ip(data, false)?;
+                }
+                Ok(Some(data.to_vec()))
+            }
+            1 if self.mode == Mode::Ip => {
+                let assignments: Vec<_> = proxy_ip::assignments(&body, false)?
+                    .into_iter()
+                    .map(|(_, network)| network)
+                    .collect();
+                ensure(
+                    update_grants || self.assignments == assignments,
+                    16,
+                    "VPN address grant changed",
+                )?;
+                self.assignments = assignments;
+                Ok(None)
+            }
+            3 if self.mode == Mode::Ip => {
+                proxy_ip::routes(&body)?;
+                ensure(
+                    update_grants || self.routes == body,
+                    16,
+                    "VPN route grant changed",
+                )?;
+                self.routes = body;
+                Ok(None)
+            }
+            2 if self.mode == Mode::Ip => {
+                Err(Error::new(6, "reciprocal address requests unsupported"))
+            }
+            _ => Ok(None),
+        }
+    }
+    pub(crate) fn poll_ip_read(&mut self) -> Result<IpRead> {
+        ensure(!self.closed, 2, "proxy tunnel closed")?;
+        ensure(!self.stop.load(Ordering::Acquire), 9, "proxy tunnel cancelled")?;
+        let tls = self.channel.tls_mut()?;
+        let Some((kind, body)) = self.decoder.next(&mut tls.input)? else {
+            return match tls.read_more(BUFFER) {
+                Ok(true) => Ok(IpRead::Progress),
+                Ok(false) => Ok(IpRead::Idle),
+                Err(e) => {
+                    self.closed = true;
+                    if e.code == 2 {
+                        self.decoder.finish(&tls.input)?;
+                    }
+                    Err(e)
+                }
+            };
+        };
+        match self.process_capsule(kind, body, false) {
+            Ok(Some(data)) => Ok(IpRead::Packet(data)),
+            Ok(None) => Ok(IpRead::Progress),
+            Err(e) if kind == 0 && matches!(e.code, 7 | 11 | 16) => Ok(IpRead::Rejected),
+            Err(e) => Err(e),
+        }
     }
     fn next(&mut self, end: Instant) -> Result<Option<(u64, Vec<u8>)>> {
         let tls = self.channel.tls_mut()?;
@@ -473,46 +565,12 @@ impl Tunnel {
             if let Some((kind, body)) = self.next(end)? {
                 controls += 1;
                 ensure(controls <= 64, 7, "proxy control capsule budget")?;
-                match kind {
-                    0 => {
-                        if let Some(data) = capsule::datagram(&body)? {
-                            ensure(
-                                data.len() <= if self.mode == Mode::Udp { 65527 } else { 65535 },
-                                7,
-                                "oversized proxy datagram",
-                            )?;
-                            if self.mode == Mode::Ip {
-                                let (s, d, p) = proxy_ip::packet(data)?;
-                                ensure(
-                                    self.requested_protocol
-                                        .is_none_or(|v| v == p || p == 1 || p == 58)
-                                        && self.assignments.iter().any(|n| n.contains(d))
-                                        && proxy_ip::route_permits(&self.routes, s, p)?,
-                                    16,
-                                    "IP reply outside assigned addresses or route grants",
-                                )?;
-                            }
-                            if data.len() > maximum {
-                                self.packet_pending = Some(data.to_vec());
-                                return Err(Error::new(10, "proxy receive capacity too small"));
-                            }
-                            return Ok(data.to_vec());
-                        }
+                if let Some(data) = self.process_capsule(kind, body, true)? {
+                    if data.len() > maximum {
+                        self.packet_pending = Some(data);
+                        return Err(Error::new(10, "proxy receive capacity too small"));
                     }
-                    1 if self.mode == Mode::Ip => {
-                        self.assignments = proxy_ip::assignments(&body, false)?
-                            .into_iter()
-                            .map(|(_, n)| n)
-                            .collect();
-                    }
-                    3 if self.mode == Mode::Ip => {
-                        proxy_ip::routes(&body)?;
-                        self.routes = body;
-                    }
-                    2 if self.mode == Mode::Ip => {
-                        return Err(Error::new(6, "reciprocal address requests unsupported"))
-                    }
-                    _ => {}
+                    return Ok(data);
                 }
             }
         }
@@ -950,12 +1008,24 @@ fn serve(
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
                 Err(e) => return Err(e.into()),
             },
-            None => device.as_mut().unwrap().receive()?,
+            None => {
+                let result = device.as_mut().unwrap().receive().and_then(|packet| {
+                    if let Some(bytes) = &packet {
+                        config.ip.as_ref().unwrap().permits(bytes, false, &scope)?;
+                    }
+                    Ok(packet)
+                });
+                match result {
+                    Ok(packet) => packet,
+                    Err(e) if matches!(e.code, 7 | 11 | 16) => {
+                        counters.denied.fetch_add(1, Ordering::Relaxed);
+                        None
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
         };
         if let Some(bytes) = packet {
-            if mode == Mode::Ip {
-                config.ip.as_ref().unwrap().permits(&bytes, false, &scope)?;
-            }
             let wire = if mode == Mode::Tcp {
                 bytes.clone()
             } else {
@@ -1287,11 +1357,11 @@ mod tests {
             .is_err());
     }
     #[cfg(unix)]
-    #[test]
-    fn connect_ip_transfers_valid_ipv4_ipv6_via_an_adopted_packet_device_and_refuses_replayed_address_requests(
-    ) {
+    fn virtual_ip_proxy(
+        w: &Work,
+        idle_ms: u32,
+    ) -> (Server, ClientConfig, std::os::unix::net::UnixDatagram) {
         use std::os::{fd::IntoRawFd, unix::net::UnixDatagram};
-        let w = Work::new();
         let credentials = w.0.join("proxy.key");
         journal::create_key(&credentials).unwrap();
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/native/fixtures");
@@ -1303,6 +1373,7 @@ mod tests {
         let mut policy = Policy::new();
         policy.limits.sessions = 4;
         policy.limits.handshakes = 4;
+        policy.limits.idle_ms = idle_ms;
         let config = ServerConfig {
             bind: "127.0.0.1:0".parse().unwrap(),
             certificate: fixtures
@@ -1329,6 +1400,14 @@ mod tests {
             timeout_ms: 3000,
             http_version: 1,
         };
+        (server, cfg, network)
+    }
+    #[cfg(unix)]
+    #[test]
+    fn connect_ip_transfers_valid_ipv4_ipv6_via_an_adopted_packet_device_and_refuses_replayed_address_requests(
+    ) {
+        let w = Work::new();
+        let (server, cfg, network) = virtual_ip_proxy(&w, 30000);
         let mut client = Tunnel::connect(&cfg, Mode::Ip, "*,17", None).unwrap();
         assert_eq!(client.assignments.len(), 2);
         assert!(Tunnel::connect(&cfg, Mode::Ip, "*,17", None).is_err());
@@ -1382,5 +1461,122 @@ mod tests {
         assert_eq!(server.statistics().outgoing, expected as u64);
         assert_eq!(server.statistics().ip, 1);
         println!("{{\"case\":\"connect_ip_adopted_packet_device\",\"status\":\"PASS\",\"ipv4\":true,\"ipv6\":true,\"native_privileged_tun\":false}}");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn vpn_forwards_dual_stack_with_bounded_backpressure_and_packet_filtering() {
+        use crate::vpn::{Config, Vpn};
+        use std::os::{fd::IntoRawFd, unix::net::UnixDatagram};
+
+        let work = Work::new();
+        let (server, proxy, network) = virtual_ip_proxy(&work, 600);
+        let config = Config {
+            proxy,
+            target: "*,17".into(),
+            interface: "packet-test".into(),
+            library: String::new(),
+            create: false,
+            mtu: 1280,
+            keepalive_ms: 25,
+        };
+        let (device, application) = UnixDatagram::pair().unwrap();
+        application
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        #[cfg(target_os = "linux")]
+        let prefilled = {
+            device.set_nonblocking(true).unwrap();
+            let mut count = 0;
+            loop {
+                match device.send(&[0]) {
+                    Ok(1) => count += 1,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break count,
+                    e => panic!("unexpected packet device result: {e:?}"),
+                }
+                assert!(count < 4096);
+            }
+        };
+        let tunnel = Tunnel::connect(&config.proxy, Mode::Ip, &config.target, None).unwrap();
+        let device = Device::adopt(device.into_raw_fd() as i64).unwrap();
+        let mut vpn = Vpn::with_device(tunnel, device, &config).unwrap();
+        assert_eq!(vpn.assignments().len(), 2);
+        let start = Instant::now();
+        assert_eq!(vpn.poll(0).unwrap(), 0);
+        assert!(start.elapsed() < Duration::from_secs(1));
+
+        let until = Instant::now() + Duration::from_millis(750);
+        while Instant::now() < until {
+            vpn.poll(20).unwrap();
+        }
+        assert_eq!(server.statistics().active, 1);
+
+        let mut spoofed = packet(false, false);
+        spoofed[12..16].copy_from_slice(&[10, 1, 0, 3]);
+        let mut outside = packet(true, false);
+        outside[24..28].copy_from_slice(&[0x20, 1, 0x0d, 0xba]);
+        for bytes in [
+            &[0x45][..],
+            &spoofed,
+            &outside,
+            &packet(false, false),
+            &packet(true, false),
+        ] {
+            application.send(bytes).unwrap();
+        }
+        let until = Instant::now() + Duration::from_secs(3);
+        while vpn.statistics().outgoing < 2 {
+            assert!(Instant::now() < until);
+            vpn.poll(20).unwrap();
+        }
+        let mut buffer = vec![0; 65535];
+        for v6 in [false, true] {
+            let count = network.recv(&mut buffer).unwrap();
+            assert_eq!(&buffer[..count], packet(v6, false));
+        }
+        let mut unexpected_reply = packet(false, true);
+        unexpected_reply[12..16].copy_from_slice(&[198, 51, 100, 1]);
+        let mut oversized = packet(false, true);
+        oversized.resize(1281, 0);
+        oversized[2..4].copy_from_slice(&1281u16.to_be_bytes());
+        for bytes in [
+            &unexpected_reply,
+            &oversized,
+            &packet(false, true),
+            &packet(true, true),
+        ] {
+            network.send(bytes).unwrap();
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let until = Instant::now() + Duration::from_secs(3);
+            while vpn.statistics().blocked_incoming == 0 {
+                assert!(Instant::now() < until);
+                vpn.poll(20).unwrap();
+            }
+            assert_eq!(vpn.statistics().pending, packet(false, true).len());
+            assert_eq!(vpn.statistics().incoming, 0);
+            for _ in 0..prefilled {
+                assert_eq!(application.recv(&mut buffer).unwrap(), 1);
+            }
+        }
+        let until = Instant::now() + Duration::from_secs(3);
+        while vpn.statistics().incoming < 2 {
+            assert!(Instant::now() < until);
+            vpn.poll(20).unwrap();
+        }
+        for v6 in [false, true] {
+            let count = application.recv(&mut buffer).unwrap();
+            assert_eq!(&buffer[..count], packet(v6, true));
+        }
+        let stats = vpn.statistics();
+        let expected = (packet(false, false).len() + packet(true, false).len()) as u64;
+        assert_eq!((stats.outgoing, stats.incoming), (2, 2));
+        assert_eq!((stats.sent_bytes, stats.received_bytes), (expected, expected));
+        assert_eq!(
+            (stats.rejected_outgoing, stats.rejected_incoming, stats.pending),
+            (3, 1, 0)
+        );
+        assert_eq!(server.statistics().denied, 1);
     }
 }

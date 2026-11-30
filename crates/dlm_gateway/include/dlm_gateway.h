@@ -72,6 +72,33 @@ dln_gateway_io dln_gateway_proxy_server_stop(void*);
 dln_gateway_proxy_statistics dln_gateway_proxy_server_statistics(void*);
 dln_gateway_io dln_gateway_proxy_server_address(void*,uint8_t*,size_t);
 dln_gateway_transfer dln_gateway_carriers(uint8_t*,size_t);
+typedef struct {
+    uint64_t outgoing,incoming,sent_bytes,received_bytes;
+    uint64_t rejected_outgoing,rejected_incoming,blocked_outgoing,blocked_incoming;
+    size_t pending;
+    uint32_t mtu;
+    int32_t status,system;
+} dln_gateway_vpn_stats;
+dln_gateway_opened dln_gateway_vpn_open(const uint8_t*,size_t);
+void dln_gateway_vpn_close(void*);
+dln_gateway_io dln_gateway_vpn_poll(void*,uint32_t);
+dln_gateway_io dln_gateway_vpn_stop(void*);
+dln_gateway_vpn_stats dln_gateway_vpn_statistics(void*);
+dln_gateway_io dln_gateway_vpn_interface(void*,uint8_t*,size_t);
+typedef struct {
+    uint64_t reconnects,discarded;
+    uint32_t transport,connected;
+    int32_t status,system;
+} dln_gateway_vpn_transport_stats;
+typedef struct {
+    uint64_t accepted,authenticated,denied,active,incoming,outgoing,dropped,revoked,failed,policy_errors;
+    int32_t status,system;
+} dln_gateway_vpn_server_stats;
+dln_gateway_vpn_transport_stats dln_gateway_vpn_transport(void*);
+dln_gateway_opened dln_gateway_vpn_server_open(const uint8_t*,size_t);
+void dln_gateway_vpn_server_close(void*);
+dln_gateway_vpn_server_stats dln_gateway_vpn_server_statistics(void*);
+dln_gateway_io dln_gateway_vpn_server_address(void*,size_t,uint8_t*,size_t);
 #ifdef __cplusplus
 }
 #endif

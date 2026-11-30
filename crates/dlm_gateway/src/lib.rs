@@ -17,6 +17,11 @@ pub mod protocol;
 mod service;
 pub mod path;
 pub mod transport;
+pub mod vpn;
+mod vpn_client;
+pub mod vpn_server;
+mod vpn_system;
+mod vpn_wire;
 
 use std::fmt;
 pub type Result<T> = std::result::Result<T, Error>;

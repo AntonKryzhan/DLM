@@ -17,6 +17,21 @@ pub struct IpPacket {
     pub system: i32,
 }
 #[repr(C)]
+#[derive(Default)]
+pub struct TunConfig {
+    pub kind: u32,
+    pub mode: u32,
+    pub mtu: u32,
+    pub max_packet: u32,
+    pub ring_capacity: u32,
+    pub memory: usize,
+    pub configure: bool,
+    pub ipv4: Address,
+    pub ipv6: Address,
+    pub ipv4_prefix: u32,
+    pub ipv6_prefix: u32,
+}
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Io {
     pub count: usize,
@@ -355,5 +370,9 @@ extern "C" {
     pub fn dgn_ip_send(handle: Handle, data: *const u8, count: usize) -> Io;
     pub fn dgn_ip_packet(data: *const u8, count: usize) -> IpPacket;
     pub fn dgn_ip_close(handle: Handle);
+    pub fn dlm_tun_permission(flags: u32) -> Opened;
+    pub fn dlm_tun_open(authority: Opened, name: Text, library: Text, config: TunConfig) -> Opened;
+    pub fn dlm_tun_name(handle: Handle, data: *mut u8, capacity: usize) -> Io;
+    pub fn dlm_tun_discard(handle: Handle) -> Io;
     pub fn dgn_udp_dont_fragment(descriptor: i64, family: u32) -> Io;
 }
