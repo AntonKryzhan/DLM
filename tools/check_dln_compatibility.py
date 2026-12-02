@@ -199,6 +199,21 @@ REVIEWED_CPU_VULKAN_UPDATES = {
     ),
 }
 
+# QShield adds an optional provider entry point and preserves the network C ABI.
+REVIEWED_QUIC_UPDATES = {
+    "crates/dlm_core/src/native/network.c": (
+        REVIEWED_SOURCE_UPDATES["crates/dlm_core/src/native/network.c"][0],
+        "3d648846d7c63ecb1d8a631550296d8cfdad4b8b535de9912b7b4690cf6884f7",
+        "QShield loader admission for the optional hybrid QUIC profile",
+    ),
+    "native/quic/provider.c": (
+        "97e325eeaa238824dd7c5613de6afae76f71a12720ca1658cf707297c0fe69fc",
+        "98c5b23f4eda318ab7755fd3b27e3503bebec4f9bbcc6a79706931d5fd4e1ea5",
+        "QShield TLS 1.3 group enforcement in the QUIC provider",
+    ),
+}
+
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -289,6 +304,10 @@ def check(root, snapshot):
             if update and expected == update[0] and current_digest == update[1]:
                 reviewed.append({"path": relative, "baseline_sha256": expected, "current_sha256": update[1],
                                  "reason": "v0.152.0 CPU kernel and Vulkan hardware compute integration"})
+                continue
+            update = REVIEWED_QUIC_UPDATES.get(relative)
+            if update and expected == update[0] and current_digest == update[1]:
+                reviewed.append({"path": relative, "baseline_sha256": expected, "current_sha256": update[1], "reason": update[2]})
                 continue
             normalized = path.read_bytes()
             if relative == "crates/dlm_core/src/native/emit.rs":

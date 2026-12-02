@@ -213,10 +213,10 @@ static const ngtcp2_callbacks q_callbacks={
 };
 static void q_fail(qc *c,int status,int system) {
     if(c->state>=Q_CLOSING) return;
-    if(c->status!=Q_TLS) c->status=status;
-    c->system=system;c->state=Q_CLOSING;
+    if(c->ep->pq_priority && c->status==Q_TLS) status=Q_TLS;
+    c->status=status;c->system=system;c->state=Q_CLOSING;
     if(system<0) { if(system==NGTCP2_ERR_CRYPTO) ngtcp2_ccerr_set_tls_alert(&c->error,ngtcp2_conn_get_tls_alert2(c->conn),NULL,0);else ngtcp2_ccerr_set_liberr(&c->error,system,NULL,0); }
-    else ngtcp2_ccerr_set_application_error(&c->error,(uint64_t)c->status,NULL,0);
+    else ngtcp2_ccerr_set_application_error(&c->error,(uint64_t)status,NULL,0);
     uint64_t pto=ngtcp2_conn_get_pto2(c->conn);if(pto>10*NGTCP2_SECONDS) pto=10*NGTCP2_SECONDS;c->retire=q_now()+3*pto;
 }
 static void q_connection_free(qc *c) {
