@@ -1,0 +1,80 @@
+name: QShield Windows native TLS
+on:
+  push:
+    branches: [codex/qshield-quic-windows]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git curl make diffutils
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-gnutls
+            mingw-w64-ucrt-x86_64-meson
+            mingw-w64-ucrt-x86_64-pkgconf
+      - name: Compile the Windows adapter and test the stock DLL
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          out="$PWD/.qshield/bin"
+          mkdir -p "$out"
+          cp /ucrt64/bin/*.dll "$out/"
+          gcc -std=gnu11 -O1 -DNGTCP2_STATICLIB -fvisibility=hidden \
+            -Ivendor/ngtcp2/lib/includes -Ivendor/ngtcp2/lib -Ivendor/ngtcp2/crypto/includes \
+            -Ivendor/ngtcp2/crypto -Ivendor/gnutls-headers \
+            vendor/ngtcp2/lib/*.c vendor/ngtcp2/crypto/shared.c vendor/ngtcp2/crypto/gnutls/gnutls.c \
+            native/quic/provider.c -shared -lgnutls -lws2_32 -static-libgcc -o "$out/dlm-quic-1.dll"
+          gcc -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-misleading-indentation -UNDEBUG \
+            crates/dlm_core/tests/native_hosts/dln_quic_host.c -lws2_32 -o "$out/quic-host.exe"
+          fixtures=examples/native/fixtures
+          export DLM_LIBQUIC="$(cygpath -aw "$out/dlm-quic-1.dll")"
+          "$out/quic-host.exe" "$fixtures/quic-test-ca.pem" "$fixtures/quic-test-server.pem" "$fixtures/quic-test-key.pem"
+          DLM_QUIC_TLS_PROFILE=SecP384r1MLKEM1024 \
+            "$out/quic-host.exe" "$fixtures/quic-test-ca.pem" "$fixtures/quic-test-server.pem" "$fixtures/quic-test-key.pem" --expect-unsupported
+      - name: Build leancrypto for Windows
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          root="$PWD"
+          out="$root/.qshield/bin"
+          cd "$root/.qshield"
+          curl -fsSL --connect-timeout 20 --max-time 120 --retry 3 https://codeload.github.com/smuellerDD/leancrypto/tar.gz/65eb4e7e84e3a5499460a66b1623ccf6c59628b1 -o leancrypto.tar.gz
+          mkdir leancrypto
+          tar -xzf leancrypto.tar.gz --strip-components=1 -C leancrypto
+          meson setup leancrypto-build leancrypto --prefix="$(cygpath -am /ucrt64)" --buildtype=release -Dsbsigntools=disabled
+          meson compile -C leancrypto-build -j 4
+          meson install -C leancrypto-build
+          pkg-config --modversion leancrypto
+          cp /ucrt64/bin/*leancrypto*.dll "$out/"
+      - name: Configure GnuTLS against leancrypto
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          cd "$PWD/.qshield"
+          curl -fsSL --connect-timeout 20 --max-time 120 --retry 3 https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.14.tar.xz -o gnutls.tar.xz
+          printf '%s  %s\n' 7e2d258071f5db9620aa7ff34259331d004f7beafa3eb18560cfaf60acfbf02a gnutls.tar.xz | sha256sum -c
+          tar -xJf gnutls.tar.xz
+          cd gnutls-3.8.14
+          ./configure --host=x86_64-w64-mingw32 --prefix=/ucrt64 --with-leancrypto \
+            --without-p11-kit --disable-doc --disable-cxx --disable-static --disable-tests --disable-tools --disable-nls --disable-gcc-warnings
+      - name: Build the GnuTLS DLL and verify both hybrid QUIC roles
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          out="$PWD/.qshield/bin"
+          gnutls="$PWD/.qshield/gnutls-3.8.14"
+          make -C "$gnutls/gl" -j4
+          make -C "$gnutls/lib" -j4
+          cp "$gnutls/lib/.libs/libgnutls-30.dll" "$out/"
+          fixtures=examples/native/fixtures
+          export DLM_LIBQUIC="$(cygpath -aw "$out/dlm-quic-1.dll")"
+          export DLM_QUIC_TLS_PROFILE=SecP384r1MLKEM1024
+          "$out/quic-host.exe" "$fixtures/quic-test-ca.pem" "$fixtures/quic-test-server.pem" "$fixtures/quic-test-key.pem"
