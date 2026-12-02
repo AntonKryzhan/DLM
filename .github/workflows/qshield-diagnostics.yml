@@ -1,0 +1,41 @@
+name: QShield acceptance diagnostics
+on:
+  push:
+    branches: [codex/qshield-quic-diagnostics]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46394744737
+          name: dln-linux-acceptance
+          path: before
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46784448250
+          name: dln-linux-acceptance
+          path: after
+      - name: Compare acceptance results
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          for directory in ("before", "after"):
+              for path in Path(directory).rglob("report.json"):
+                  report = json.loads(path.read_text())
+                  if report.get("format") != "DLM-DLN-ACCEPTANCE-v1":
+                      continue
+                  print(directory, report["status"], report["test_counts"])
+                  for case in report["steps"]:
+                      if case["status"] != "PASS":
+                          print(case["name"], case["status"], case.get("error"), case.get("exit_code"))
+                          log = path.parent / case.get("log", "")
+                          if log.is_file():
+                              print("\n".join(log.read_text(errors="replace").splitlines()[-32:]))
+          PY
