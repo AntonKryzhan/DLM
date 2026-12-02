@@ -97,6 +97,12 @@ dnn_io dgn_tls_read(void *handle,uint8_t *out,size_t count) { dgn_tls *t=handle;
 dnn_io dgn_tls_write(void *handle,const uint8_t *bytes,size_t count) { dgn_tls *t=handle;if(t->client) return dlm_net_send(t->socket,bytes,count);ptrdiff_t n=t->api.write(t->session,bytes,count);return dnn_result(n>=0?(size_t)n:0,n>=0?0:(n==-28 || n==-52)?DNN_WOULD_BLOCK:DNN_TLS,n<0?(int)n:0); }
 
 /* QUIC retains its pinned provider ABI; Rust serializes endpoint access. */
+int32_t dgn_carrier_tls_policy(bool quic) {
+    int profile=dnq_tls_profile();
+    if(profile==DNQ_TLS_INVALID) return DNN_INVALID;
+    if(profile==DNQ_TLS_PQ && !quic) return DNN_UNSUPPORTED;
+    return DNN_OK;
+}
 dq_open dgn_quic_new(dq_addr address,bool server,dq_text certificate,dq_text key,uint32_t connections) {
     dq_config config={connections,8,2048,30000,5000,2,16777216,65536};dq_text alpn={(const uint8_t*)"dlm-gateway/1",13};return dlm_net_quic_open(address,server,alpn,certificate,key,config);
 }

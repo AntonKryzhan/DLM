@@ -56,6 +56,17 @@ impl Kind {
     pub fn is_tls(self) -> bool {
         matches!(self, Self::Tls | Self::WebSocket | Self::HttpsConnect)
     }
+    fn check_tls_policy(self) -> Result<()> {
+        let quic = matches!(self, Self::QuicStream | Self::QuicDatagram);
+        match unsafe { ffi::dgn_carrier_tls_policy(quic) } {
+            0 => Ok(()),
+            4 => Err(Error::new(4, "invalid DLM_QUIC_TLS_PROFILE")),
+            code => Err(Error::new(
+                code,
+                "SecP384r1MLKEM1024 requires a QUIC gateway carrier",
+            )),
+        }
+    }
     pub fn maximum(self) -> usize {
         if self == Self::QuicDatagram {
             1000
@@ -255,6 +266,7 @@ impl Channel {
         ms: u32,
         source: Option<SocketAddr>,
     ) -> Result<Self> {
+        kind.check_tls_policy()?;
         if let Some(source) = source {
             ensure(
                 source.is_ipv4() == peer.is_ipv4()
@@ -580,6 +592,7 @@ impl Listener {
         stop: Arc<AtomicBool>,
     ) -> Result<Self> {
         ensure((1..=256).contains(&maximum), 4, "listener capacity bound")?;
+        kind.check_tls_policy()?;
         if kind.is_tls() {
             let certificate = CString::new(certificate)
                 .map_err(|_| Error::new(4, "certificate path contains NUL"))?;

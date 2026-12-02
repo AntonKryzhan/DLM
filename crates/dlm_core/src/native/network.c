@@ -2053,8 +2053,16 @@ typedef struct {
 /* END DLM QUIC ABI 1 */
 /* DLN general QUIC loader: one pinned ABI; no fallback after an explicit path. */
 static const dq_api *dnq;
+static dq_open (*dnq_open_pq)(dq_addr,bool,dq_text,dq_text,dq_text,dq_config);
 static void *dnq_module;
 static atomic_int dnq_state=0;
+enum { DNQ_TLS_INVALID=-1,DNQ_TLS_DEFAULT,DNQ_TLS_PQ };
+static int dnq_tls_profile(void) {
+    const char *profile=getenv("DLM_QUIC_TLS_PROFILE");
+    if(!profile || !strcmp(profile,"default")) return DNQ_TLS_DEFAULT;
+    if(!strcmp(profile,"SecP384r1MLKEM1024")) return DNQ_TLS_PQ;
+    return DNQ_TLS_INVALID;
+}
 static bool dnq_load(void) {
     int state=atomic_load_explicit(&dnq_state,memory_order_acquire);if(state==2) return true;if(state==-1) return false;
     int expected=0;if(atomic_compare_exchange_strong(&dnq_state,&expected,1)) {
@@ -2076,7 +2084,12 @@ static bool dnq_load(void) {
 #endif
         }
         dnq=get?get(1):NULL;bool ok=dnq && dnq->abi==1 && dnq->size==sizeof(dq_api) && dnq->ngtcp2_version==0x011a00;
-        if(!ok) { dnq=NULL;dnc_unload(dnq_module);dnq_module=NULL; }atomic_store_explicit(&dnq_state,ok?2:-1,memory_order_release);return ok;
+        if(ok) {
+            void *symbol=dnn_symbol(dnq_module,"dlm_quic_open_pq_v1");
+            _Static_assert(sizeof dnq_open_pq==sizeof symbol,"QUIC provider function pointer size");
+            if(symbol) memcpy(&dnq_open_pq,&symbol,sizeof dnq_open_pq);
+        }else { dnq=NULL;dnc_unload(dnq_module);dnq_module=NULL; }
+        atomic_store_explicit(&dnq_state,ok?2:-1,memory_order_release);return ok;
     }
     while((state=atomic_load_explicit(&dnq_state,memory_order_acquire))==1) {
 #if defined(_WIN32)
@@ -2089,10 +2102,15 @@ static bool dnq_load(void) {
 uint32_t dlm_net_quic_version(void) { return dnq_load()?dnq->ngtcp2_version:0; }
 dnn_io dlm_net_quic_shutdown(void) {
     if(atomic_load(&dnn_live) || atomic_load(&dnq_state)==1) return dnn_result(0,DNN_INVALID,0);
-    dnc_unload(dnq_module);dnq_module=NULL;dnq=NULL;atomic_store(&dnq_state,0);return dnn_result(0,DNN_OK,0);
+    dnc_unload(dnq_module);dnq_module=NULL;dnq=NULL;dnq_open_pq=NULL;atomic_store(&dnq_state,0);return dnn_result(0,DNN_OK,0);
 }
 dq_open dlm_net_quic_open(dq_addr address,bool server,dq_text alpn,dq_text certificate,dq_text key,dq_config config) {
-    if(!dnq_load()) { dq_open r={NULL,DNN_UNSUPPORTED,0};return r; }dq_open r=dnq->open(address,server,alpn,certificate,key,config);if(r.handle) atomic_fetch_add(&dnn_live,1);return r;
+    int profile=dnq_tls_profile();
+    if(profile==DNQ_TLS_INVALID) return (dq_open){NULL,DNN_INVALID,0};
+    if(!dnq_load() || (profile==DNQ_TLS_PQ && !dnq_open_pq)) return (dq_open){NULL,DNN_UNSUPPORTED,0};
+    dq_open r=(profile==DNQ_TLS_PQ?dnq_open_pq:dnq->open)(address,server,alpn,certificate,key,config);
+    if(r.handle) atomic_fetch_add(&dnn_live,1);
+    return r;
 }
 void dlm_net_quic_close(void *handle) { if(handle && dnq) { dnq->close(handle);atomic_fetch_sub(&dnn_live,1); } }
 dq_resolved dlm_net_quic_local(void *handle) { if(!dnq) { dq_resolved r={0};r.status=DNN_INVALID;return r; }return dnq->local(handle); }

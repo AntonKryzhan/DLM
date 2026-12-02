@@ -52,6 +52,8 @@ enum { Q_CONNECTED=1,Q_STREAM,Q_DATA,Q_RESET,Q_DATAGRAM,Q_DISCONNECTED,Q_PATH,Q_
 #define Q_CID 8
 #define Q_MAX_DGRAM 1100
 #define Q_APP_MAX UINT64_C(0x3fffffffffffffff)
+#define Q_TLS_PRIORITY "NORMAL:-VERS-ALL:+VERS-TLS1.3:%DISABLE_TLS13_COMPAT_MODE"
+#define Q_PQ_PRIORITY Q_TLS_PRIORITY ":-GROUP-ALL:+GROUP-SECP384R1-MLKEM1024"
 typedef struct qe qe;
 typedef struct qc qc;
 typedef struct qs qs;
@@ -68,7 +70,8 @@ struct qc {
 struct qe {
     uint64_t magic; dq_config config; size_t used; qfd fd,migration;
     struct sockaddr_storage local,migration_local; qlen local_len,migration_len;
-    gnutls_certificate_credentials_t cred; bool server,wsa; uint8_t alpn[255]; size_t alpn_len;
+    gnutls_certificate_credentials_t cred; gnutls_priority_t pq_priority;
+    bool server,wsa; uint8_t alpn[255]; size_t alpn_len;
     qc *connections; uint32_t connection_count,event_count; event *head,*tail; uint64_t event_id;
     uint8_t pending[Q_PACKET]; size_t pending_len; struct sockaddr_storage pending_peer;
     qlen pending_peer_len; qfd pending_fd; uint64_t pending_connection;
@@ -158,6 +161,9 @@ static int q_handshake(ngtcp2_conn *conn,void *opaque) {
     (void)conn;qc *c=opaque;gnutls_datum_t selected;unsigned status=0;
     if(gnutls_alpn_get_selected_protocol(c->tls,&selected) || selected.size!=c->ep->alpn_len || memcmp(selected.data,c->ep->alpn,selected.size)) return NGTCP2_ERR_CALLBACK_FAILURE;
     if(!c->ep->server && (gnutls_certificate_verify_peers3(c->tls,c->hostname,&status)<0 || status)) { c->status=Q_TLS;return NGTCP2_ERR_CALLBACK_FAILURE; }
+    if(c->ep->pq_priority && gnutls_group_get(c->tls)!=GNUTLS_GROUP_EXP_SECP384R1_MLKEM1024) {
+        c->status=Q_TLS;return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
     c->state=Q_READY;return q_event_push(c,Q_CONNECTED,0,-1,0,0,NULL,0);
 }
 static int q_remote_stream(ngtcp2_conn *conn,int64_t id,void *opaque) { (void)conn;qc *c=opaque;if(!q_stream_new(c,id)) return NGTCP2_ERR_CALLBACK_FAILURE;return q_event_push(c,Q_STREAM,0,id,0,0,NULL,0); }
@@ -206,9 +212,11 @@ static const ngtcp2_callbacks q_callbacks={
     .stream_reset=q_stream_reset,.recv_datagram=q_datagram_received,.path_validation=q_path
 };
 static void q_fail(qc *c,int status,int system) {
-    if(c->state>=Q_CLOSING) return;c->status=status;c->system=system;c->state=Q_CLOSING;
+    if(c->state>=Q_CLOSING) return;
+    if(c->status!=Q_TLS) c->status=status;
+    c->system=system;c->state=Q_CLOSING;
     if(system<0) { if(system==NGTCP2_ERR_CRYPTO) ngtcp2_ccerr_set_tls_alert(&c->error,ngtcp2_conn_get_tls_alert2(c->conn),NULL,0);else ngtcp2_ccerr_set_liberr(&c->error,system,NULL,0); }
-    else ngtcp2_ccerr_set_application_error(&c->error,(uint64_t)status,NULL,0);
+    else ngtcp2_ccerr_set_application_error(&c->error,(uint64_t)c->status,NULL,0);
     uint64_t pto=ngtcp2_conn_get_pto2(c->conn);if(pto>10*NGTCP2_SECONDS) pto=10*NGTCP2_SECONDS;c->retire=q_now()+3*pto;
 }
 static void q_connection_free(qc *c) {
@@ -231,7 +239,8 @@ static qc *q_connection_new(qe *e,const ngtcp2_path *path,const ngtcp2_pkt_hd *h
     int r=hd?ngtcp2_conn_server_new(&c->conn,&dcid,&scid,path,version,&q_callbacks,&settings,&params,&c->mem,c):ngtcp2_conn_client_new(&c->conn,&dcid,&scid,path,version,&q_callbacks,&settings,&params,&c->mem,c);if(r) { *error=r;goto bad; }
     r=gnutls_init(&c->tls,(e->server?GNUTLS_SERVER:GNUTLS_CLIENT)|GNUTLS_NO_TICKETS|GNUTLS_NO_AUTO_SEND_TICKET|GNUTLS_NO_END_OF_EARLY_DATA);if(r) { *error=r;goto bad; }
     if((e->server?ngtcp2_crypto_gnutls_configure_server_session(c->tls):ngtcp2_crypto_gnutls_configure_client_session(c->tls)) ||
-       gnutls_priority_set_direct(c->tls,"NORMAL:-VERS-ALL:+VERS-TLS1.3:%DISABLE_TLS13_COMPAT_MODE",NULL) || gnutls_credentials_set(c->tls,GNUTLS_CRD_CERTIFICATE,e->cred)) { *error=Q_TLS;goto bad; }
+       (e->pq_priority?gnutls_priority_set(c->tls,e->pq_priority):gnutls_priority_set_direct(c->tls,Q_TLS_PRIORITY,NULL)) ||
+       gnutls_credentials_set(c->tls,GNUTLS_CRD_CERTIFICATE,e->cred)) { *error=Q_TLS;goto bad; }
     gnutls_handshake_set_max_packet_length(c->tls,65536);gnutls_session_set_ptr(c->tls,&c->ref);ngtcp2_conn_set_tls_native_handle(c->conn,c->tls);
     gnutls_datum_t alpn={e->alpn,(unsigned)e->alpn_len};if(gnutls_alpn_set_protocols(c->tls,&alpn,1,GNUTLS_ALPN_MANDATORY|(e->server?GNUTLS_ALPN_SERVER_PRECEDENCE:0))) { *error=Q_TLS;goto bad; }
     if(!e->server) { strcpy(c->hostname,hostname);gnutls_session_set_verify_cert(c->tls,c->hostname,0);uint8_t numeric[16];
@@ -394,7 +403,9 @@ static void q_destroy(void *handle) {
     qe *e=q_endpoint(handle);if(!e) return;e->magic=0;if(e->fd!=Q_BAD) q_close(e->fd);if(e->migration!=Q_BAD) q_close(e->migration);
     while(e->connections) { qc *next=e->connections->next;q_connection_free(e->connections);e->connections=next; }
     while(e->head) { event *next=e->head->next;qf(e->head,e);e->head=next; }
-    if(e->cred) gnutls_certificate_free_credentials(e->cred);gnutls_global_deinit();
+    if(e->cred) gnutls_certificate_free_credentials(e->cred);
+    if(e->pq_priority) gnutls_priority_deinit(e->pq_priority);
+    gnutls_global_deinit();
 #if defined(_WIN32)
     if(e->wsa) WSACleanup();
 #endif
@@ -412,12 +423,21 @@ static int q_read_file(qe *e,const char *path,gnutls_datum_t *out) {
     if(length<=0 || length>4*1024*1024 || fseek(f,0,SEEK_SET)) { fclose(f);return Q_LIMIT; }out->data=qa((size_t)length,e);if(!out->data) { fclose(f);return Q_LIMIT; }out->size=(unsigned)length;
     bool ok=fread(out->data,1,out->size,f)==out->size;fclose(f);if(!ok) { volatile uint8_t *bytes=out->data;for(unsigned i=0;i<out->size;i++) bytes[i]=0;qf(out->data,e);out->data=NULL;return Q_SYSTEM; }return Q_OK;
 }
-static dq_open q_create(dq_addr local,bool server,dq_text alpn,dq_text certificate,dq_text key,dq_config config) {
+static dq_open q_create_with_profile(dq_addr local,bool server,dq_text alpn,dq_text certificate,dq_text key,dq_config config,bool require_hybrid) {
     if(config.connections<1 || config.connections>128 || config.streams<4 || config.streams>1024 || config.events<4 || config.events>65536 || !config.idle_ms || !config.handshake_ms || config.handshake_ms>config.idle_ms ||
        config.congestion<1 || config.congestion>2 || config.memory<1048576 || config.memory>268435456 || config.window<1024 || config.window>16777216 || config.window>config.memory/4 || !q_input(alpn.data,alpn.len,255) || !alpn.len) return qo(NULL,Q_INVALID,0);
     char certpath[32768],keypath[32768];if(!q_string(certificate,certpath,sizeof certpath,!server) || !q_string(key,keypath,sizeof keypath,!server)) return qo(NULL,Q_INVALID,0);
     if(!gnutls_check_version("3.7.5") || gnutls_global_init()) return qo(NULL,Q_UNSUPPORTED,0);qe *e=calloc(1,sizeof *e);if(!e) { gnutls_global_deinit();return qo(NULL,Q_LIMIT,0); }
     e->magic=Q_MAGIC;e->config=config;e->used=sizeof *e;e->fd=e->migration=Q_BAD;e->server=server;memcpy(e->alpn,alpn.data,alpn.len);e->alpn_len=alpn.len;
+    if(require_hybrid) {
+        int error=gnutls_priority_init(&e->pq_priority,Q_PQ_PRIORITY,NULL);
+        if(error<0) { q_destroy(e);return qo(NULL,Q_UNSUPPORTED,error); }
+        const unsigned int *enabled=NULL;
+        if(gnutls_priority_group_list(e->pq_priority,&enabled)!=1 || enabled[0]!=GNUTLS_GROUP_EXP_SECP384R1_MLKEM1024 ||
+           gnutls_priority_protocol_list(e->pq_priority,&enabled)!=1 || enabled[0]!=GNUTLS_TLS1_3) {
+            q_destroy(e);return qo(NULL,Q_UNSUPPORTED,0);
+        }
+    }
 #if defined(_WIN32)
     WSADATA wsa;if(WSAStartup(MAKEWORD(2,2),&wsa)) { q_destroy(e);return qo(NULL,Q_SYSTEM,0); }e->wsa=true;
 #endif
@@ -429,6 +449,9 @@ static dq_open q_create(dq_addr local,bool server,dq_text alpn,dq_text certifica
     if(private_key.data) { volatile uint8_t *p=private_key.data;for(unsigned i=0;i<private_key.size;i++) p[i]=0;qf(private_key.data,e); }qf(cert.data,e);if(status==Q_SYSTEM) r=errno;
     if(status) { q_destroy(e);return qo(NULL,status,r); }return qo(e,Q_OK,0);
 }
+static dq_open q_create(dq_addr local,bool server,dq_text alpn,dq_text certificate,dq_text key,dq_config config) {
+    return q_create_with_profile(local,server,alpn,certificate,key,config,false);
+}
 static const dq_api q_api={1,sizeof(dq_api),NGTCP2_VERSION_NUM,q_create,q_destroy,q_local,q_connect,q_poll,q_next,q_copy,q_ack,q_open_stream,q_write,q_datagram,q_reset,q_disconnect,q_forget,q_migrate,q_stats};
 #if defined(_WIN32)
 __declspec(dllexport)
@@ -436,3 +459,12 @@ __declspec(dllexport)
 __attribute__((visibility("default")))
 #endif
 const dq_api *dlm_quic_get_api(uint32_t abi) { return abi==1?&q_api:NULL; }
+
+#if defined(_WIN32)
+__declspec(dllexport)
+#else
+__attribute__((visibility("default")))
+#endif
+dq_open dlm_quic_open_pq_v1(dq_addr local,bool server,dq_text alpn,dq_text certificate,dq_text key,dq_config config) {
+    return q_create_with_profile(local,server,alpn,certificate,key,config,true);
+}

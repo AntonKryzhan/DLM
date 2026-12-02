@@ -259,6 +259,7 @@ extern "C" {
     pub fn dgn_tls_read(p: Handle, out: *mut u8, count: usize) -> Io;
     pub fn dgn_tls_write(p: Handle, data: *const u8, count: usize) -> Io;
     pub fn dgn_tls_close(p: Handle);
+    pub fn dgn_carrier_tls_policy(quic: bool) -> i32;
     pub fn dgn_quic_new(
         address: Address,
         server: bool,

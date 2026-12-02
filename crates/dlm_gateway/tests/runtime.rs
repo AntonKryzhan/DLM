@@ -231,6 +231,42 @@ fn quic_datagrams_keep_message_boundaries_and_forward_both_destination_kinds() {
     exchange(Kind::QuicDatagram, TargetProtocol::Udp);
 }
 #[test]
+fn strict_quic_profile_rejects_non_quic_carriers() {
+    const PROFILE: &str = "SecP384r1MLKEM1024";
+    if std::env::var("DLM_QUIC_TLS_PROFILE").as_deref() != Ok(PROFILE) {
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "strict_quic_profile_rejects_non_quic_carriers"])
+            .env("DLM_QUIC_TLS_PROFILE", PROFILE)
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        return;
+    }
+    use dlm_gateway::transport::{Channel, Listener};
+    let address = "127.0.0.1:0".parse().unwrap();
+    let expected = dlm_gateway::Error::new(6, "SecP384r1MLKEM1024 requires a QUIC gateway carrier");
+    for kind in [Kind::Tls, Kind::WebSocket, Kind::HttpsConnect] {
+        assert_eq!(
+            Channel::connect(address, "localhost", "", kind, 100)
+                .err()
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            Listener::bind(address, kind, "", "", 1, Arc::new(AtomicBool::new(false)))
+                .err()
+                .unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn private_and_wrong_port_destinations_are_denied_before_connect() {
     let w = Work::new();
     let echo = tcp_echo();

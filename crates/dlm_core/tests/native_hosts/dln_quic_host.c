@@ -36,8 +36,22 @@ static void test_exchange(const char *ca,const char *cert,const char *key) {
     assert(dlm_net_quic_forget(client.handle,ci).status==0 && dlm_net_quic_forget(server.handle,si).status==0);
     dq_stats empty=dlm_net_quic_stats(client.handle,0);assert(empty.connections==0 && empty.used<initial.used);dlm_net_quic_close(client.handle);dlm_net_quic_close(server.handle);
 }
+static void test_profile_rejected(const char *ca,const char *cert,const char *key,int expected) {
+    dq_open server=dlm_net_quic_open(loopback(),true,text("dlm-host/1"),text(cert),text(key),config());
+    dq_open client=dlm_net_quic_open(loopback(),false,text("dlm-host/1"),text(ca),text(""),config());
+    assert(!server.handle && server.status==expected);
+    assert(!client.handle && client.status==expected);
+}
 int main(int argc,char **argv) {
-    if(argc!=4) { fprintf(stderr,"Usage: quic-host CA.pem certificate.pem key.pem\n");return 2; }
+    if(argc==5) {
+        int expected=!strcmp(argv[4],"--expect-unsupported")?DNN_UNSUPPORTED:
+                     !strcmp(argv[4],"--expect-invalid")?DNN_INVALID:0;
+        if(!expected) return 2;
+        test_profile_rejected(argv[1],argv[2],argv[3],expected);
+        assert(dlm_net_quic_shutdown().status==0);
+        puts("QUIC TLS profile rejected on both roles");return 0;
+    }
+    if(argc!=4) { fprintf(stderr,"Usage: quic-host CA.pem certificate.pem key.pem [--expect-unsupported|--expect-invalid]\n");return 2; }
     if(dlm_net_quic_version()!=0x011a00) { fprintf(stderr,"QUIC provider unavailable. Rebuild DLM 0.139 and check DLM_LIBQUIC / bin/dlm-quic-1.dll.\n");return 1; }
     for(unsigned i=0;i<12;i++) test_exchange(argv[1],argv[2],argv[3]);assert(dlm_net_quic_shutdown().status==0 && dlm_net_provider_shutdown().status==0);
     puts("QUIC TLS streams datagrams bounded lifecycle and cleanup OK");return 0;
