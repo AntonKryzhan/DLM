@@ -1,0 +1,43 @@
+name: QShield compatibility
+on:
+  push:
+    branches: [codex/qshield-quic-compat]
+permissions:
+  contents: read
+jobs:
+  linux-compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    container: debian:trixie
+    steps:
+      - run: apt-get update && apt-get install -y git curl ca-certificates build-essential libgnutls28-dev nettle-dev libcurl4-openssl-dev python3
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check legacy provider, unsupported PQ backend and gateway admission
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/qshield"
+          mkdir -p "$out/legacy"
+          git -c safe.directory="$PWD" archive ebd3b0ceba97f23138e49d1861d1765d453bb49e native/quic | tar -xf - -C "$out/legacy"
+          ln -s "$PWD/vendor" "$out/legacy/vendor"
+          python3 native/quic/build.py "$out/libdlm-quic-1.so"
+          python3 "$out/legacy/native/quic/build.py" "$out/legacy/libdlm-quic-1.so"
+          cc -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-misleading-indentation -UNDEBUG \
+            crates/dlm_core/tests/native_hosts/dln_quic_host.c \
+            -pthread -lm -ldl -o "$out/quic-host"
+          fixtures=examples/native/fixtures
+          run_host() {
+            "$out/quic-host" "$fixtures/quic-test-ca.pem" "$fixtures/quic-test-server.pem" "$fixtures/quic-test-key.pem" "$@"
+          }
+          export DLM_LIBQUIC="$out/libdlm-quic-1.so"
+          run_host
+          DLM_QUIC_TLS_PROFILE=SecP384r1MLKEM1024 run_host --expect-unsupported
+          DLM_QUIC_TLS_PROFILE=unknown run_host --expect-invalid
+          export DLM_LIBQUIC="$out/legacy/libdlm-quic-1.so"
+          run_host
+          DLM_QUIC_TLS_PROFILE=SecP384r1MLKEM1024 run_host --expect-unsupported
+          export DLM_LIBQUIC="$out/libdlm-quic-1.so"
+          cargo test --locked -p dlm_gateway --test runtime -- --include-ignored
