@@ -1,0 +1,194 @@
+name: QShield patch verification
+on:
+  push:
+    branches: [codex/qshield-quic-check]
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Build and verify the source ZIP
+        env:
+          BASE: ebd3b0ceba97f23138e49d1861d1765d453bb49e
+          PATCH: a4a6633e6755315213492cc8558bacf0d11b3264
+        run: |
+          git diff --check "$BASE" "$PATCH"
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import subprocess
+          import zipfile
+          base, patch = (os.environ[key] for key in ("BASE", "PATCH"))
+          names = sorted(name.decode("utf-8") for name in subprocess.check_output(
+              ["git", "diff", "--name-only", "-z", "--diff-filter=AM", base, patch]
+          ).split(b"\0") if name)
+          assert names and all(not name.startswith(".github/") for name in names)
+          archive = "DLM_QShield_QUIC_patch.zip"
+          def contents(name):
+              return subprocess.check_output(["git", "show", patch + ":" + name])
+          with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as output:
+              for name in names:
+                  output.writestr(name, contents(name))
+          with zipfile.ZipFile(archive) as output:
+              assert output.testzip() is None and output.namelist() == names
+              for name in names:
+                  assert output.read(name) == contents(name)
+                  print(name)
+          with open(archive, "rb") as output:
+              print("SHA256:", hashlib.sha256(output.read()).hexdigest())
+          PY
+      - uses: actions/upload-artifact@v7
+        with:
+          path: DLM_QShield_QUIC_patch.zip
+          archive: false
+          if-no-files-found: error
+  linux-pq:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 18
+    steps:
+      - run: pacman -Syu --noconfirm --needed git gcc gnutls python python-pip
+      - uses: actions/checkout@v4
+      - name: Exercise hybrid QUIC and reject a classical peer in both roles
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/qshield"
+          export DLM_LIBQUIC="$RUNNER_TEMP/qshield/libdlm-quic-1.so"
+          export DLM_QUIC_PREBUILT="$DLM_LIBQUIC"
+          python native/quic/build.py "$DLM_LIBQUIC"
+          cc -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-misleading-indentation -UNDEBUG \
+            crates/dlm_core/tests/native_hosts/dln_quic_host.c \
+            -pthread -lm -ldl -o "$RUNNER_TEMP/qshield/quic-host"
+          fixtures=examples/native/fixtures
+          host="$RUNNER_TEMP/qshield/quic-host"
+          "$host" "$fixtures/quic-test-ca.pem" "$fixtures/quic-test-server.pem" "$fixtures/quic-test-key.pem"
+          export DLM_QUIC_TLS_PROFILE=SecP384r1MLKEM1024
+          "$host" "$fixtures/quic-test-ca.pem" "$fixtures/quic-test-server.pem" "$fixtures/quic-test-key.pem"
+          echo "Hybrid QUIC completed on both endpoints"
+          python -m venv "$RUNNER_TEMP/qshield/venv"
+          "$RUNNER_TEMP/qshield/venv/bin/python" -m pip install aioquic==1.8.0
+          "$RUNNER_TEMP/qshield/venv/bin/python" - <<'PY'
+          import sys
+          import unittest
+          sys.path.insert(0, "crates/dlm_core/tests/native_hosts")
+          from dln_quic import Pair, QuicTests, ConnectionTerminated, HandshakeCompleted
+          class StrictTests(unittest.TestCase):
+              setUpClass = classmethod(QuicTests.setUpClass.__func__)
+              tearDownClass = classmethod(QuicTests.tearDownClass.__func__)
+              setUp = QuicTests.setUp
+              tearDown = QuicTests.tearDown
+              def test_reject_classical(self):
+                  for server in (False, True):
+                      with self.subTest(dlm_server=server):
+                          p = Pair(self, dlm_server=server)
+                          p.until(lambda: any(isinstance(e, ConnectionTerminated) for e in p.peer_events)
+                                  or any(e.kind == 6 for e, _ in p.dlm_events)
+                                  or (not server and p.api.stats(p.handle, p.connection).state >= 3))
+                          self.assertFalse(any(e.kind == 1 for e, _ in p.dlm_events))
+                          self.assertFalse(any(isinstance(e, HandshakeCompleted) for e in p.peer_events))
+          suite = unittest.defaultTestLoader.loadTestsFromTestCase(StrictTests)
+          sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
+          PY
+  linux-compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    container: debian:trixie
+    steps:
+      - run: apt-get update && apt-get install -y git curl ca-certificates build-essential libgnutls28-dev nettle-dev libcurl4-openssl-dev python3
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check legacy provider, unsupported PQ backend and gateway admission
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/qshield"
+          mkdir -p "$out/legacy"
+          git archive ebd3b0ceba97f23138e49d1861d1765d453bb49e native/quic | tar -xf - -C "$out/legacy"
+          ln -s "$PWD/vendor" "$out/legacy/vendor"
+          python3 native/quic/build.py "$out/libdlm-quic-1.so"
+          python3 "$out/legacy/native/quic/build.py" "$out/legacy/libdlm-quic-1.so"
+          cc -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-misleading-indentation -UNDEBUG \
+            crates/dlm_core/tests/native_hosts/dln_quic_host.c \
+            -pthread -lm -ldl -o "$out/quic-host"
+          fixtures=examples/native/fixtures
+          run_host() {
+            "$out/quic-host" "$fixtures/quic-test-ca.pem" "$fixtures/quic-test-server.pem" "$fixtures/quic-test-key.pem" "$@"
+          }
+          export DLM_LIBQUIC="$out/libdlm-quic-1.so"
+          run_host
+          DLM_QUIC_TLS_PROFILE=SecP384r1MLKEM1024 run_host --expect-unsupported
+          DLM_QUIC_TLS_PROFILE=unknown run_host --expect-invalid
+          export DLM_LIBQUIC="$out/legacy/libdlm-quic-1.so"
+          run_host
+          DLM_QUIC_TLS_PROFILE=SecP384r1MLKEM1024 run_host --expect-unsupported
+          export DLM_LIBQUIC="$out/libdlm-quic-1.so"
+          cargo test --locked -p dlm_gateway --test runtime -- --include-ignored
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git curl make diffutils
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-gnutls
+            mingw-w64-ucrt-x86_64-meson
+            mingw-w64-ucrt-x86_64-pkgconf
+      - name: Compile the Windows adapter and test the stock DLL
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          out="$PWD/.qshield/bin"
+          mkdir -p "$out"
+          cp /ucrt64/bin/*.dll "$out/"
+          gcc -std=gnu11 -O1 -DNGTCP2_STATICLIB -fvisibility=hidden \
+            -Ivendor/ngtcp2/lib/includes -Ivendor/ngtcp2/lib -Ivendor/ngtcp2/crypto/includes \
+            -Ivendor/ngtcp2/crypto -Ivendor/gnutls-headers \
+            vendor/ngtcp2/lib/*.c vendor/ngtcp2/crypto/shared.c vendor/ngtcp2/crypto/gnutls/gnutls.c \
+            native/quic/provider.c -shared -lgnutls -lws2_32 -static-libgcc -o "$out/dlm-quic-1.dll"
+          gcc -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-misleading-indentation -UNDEBUG \
+            crates/dlm_core/tests/native_hosts/dln_quic_host.c -lws2_32 -o "$out/quic-host.exe"
+          fixtures=examples/native/fixtures
+          export DLM_LIBQUIC="$(cygpath -aw "$out/dlm-quic-1.dll")"
+          "$out/quic-host.exe" "$fixtures/quic-test-ca.pem" "$fixtures/quic-test-server.pem" "$fixtures/quic-test-key.pem"
+          DLM_QUIC_TLS_PROFILE=SecP384r1MLKEM1024 \
+            "$out/quic-host.exe" "$fixtures/quic-test-ca.pem" "$fixtures/quic-test-server.pem" "$fixtures/quic-test-key.pem" --expect-unsupported
+      - name: Build a PQ-enabled GnuTLS DLL and verify both QUIC roles
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          root="$PWD"
+          out="$root/.qshield/bin"
+          cd "$root/.qshield"
+          curl -fsSL --retry 3 https://codeload.github.com/smuellerDD/leancrypto/tar.gz/65eb4e7e84e3a5499460a66b1623ccf6c59628b1 -o leancrypto.tar.gz
+          mkdir leancrypto
+          tar -xzf leancrypto.tar.gz --strip-components=1 -C leancrypto
+          meson setup leancrypto-build leancrypto --prefix="$(cygpath -am /ucrt64)" --buildtype=release
+          meson compile -C leancrypto-build -j 4
+          meson install -C leancrypto-build
+          pkg-config --modversion leancrypto
+          cp /ucrt64/bin/*leancrypto*.dll "$out/"
+          curl -fsSL --retry 3 https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.14.tar.xz -o gnutls.tar.xz
+          printf '%s  %s\n' 7e2d258071f5db9620aa7ff34259331d004f7beafa3eb18560cfaf60acfbf02a gnutls.tar.xz | sha256sum -c
+          tar -xJf gnutls.tar.xz
+          cd gnutls-3.8.14
+          ./configure --host=x86_64-w64-mingw32 --prefix=/ucrt64 --with-leancrypto \
+            --without-p11-kit --disable-doc --disable-cxx --disable-static
+          make -j4
+          cp lib/.libs/libgnutls-30.dll "$out/"
+          cd "$root"
+          fixtures=examples/native/fixtures
+          export DLM_LIBQUIC="$(cygpath -aw "$out/dlm-quic-1.dll")"
+          export DLM_QUIC_TLS_PROFILE=SecP384r1MLKEM1024
+          "$out/quic-host.exe" "$fixtures/quic-test-ca.pem" "$fixtures/quic-test-server.pem" "$fixtures/quic-test-key.pem"
