@@ -622,10 +622,11 @@ pub fn check(mut unit: Unit) -> Result<Mir, Vec<Diagnostic>> {
                 ));
             }
         }
-        if f.name == "main" && (!f.params.is_empty() || f.ret != Ty::Unit || f.library.is_some()) {
+        if f.name == "main" && (!f.params.is_empty()
+            || !matches!(f.ret, Ty::Unit | Ty::Scalar(Scalar::I32)) || f.library.is_some()) {
             errors.push(error(
                 f.line,
-                "native main must have signature fn main() -> Unit",
+                "native main must take no parameters and return Unit or I32",
             ));
         }
         for g in &f.guarantees {
@@ -2017,26 +2018,30 @@ impl Check<'_> {
                 Ok(Ty::Window)
             }
             "window_resize" | "window_focus" | "window_dpi" | "window_poll" | "window_gpu"
-            | "window_scene" | "window_input" | "window_handle" | "window_read" => {
+            | "window_scene" | "window_pixels" | "window_input" | "window_handle" | "window_read" => {
                 let count = match n {
                     "window_resize" => 3,
                     "window_poll" => 2,
                     "window_scene" => 6,
+                    "window_pixels" => 4,
                     "window_input" => 5,
                     _ => 1,
                 };
                 arity(count)?;
                 self.expect(&mut args[0], &Ty::Ref(Box::new(Ty::Window), false), env)?;
-                if n == "window_scene" {
+                if matches!(n, "window_scene" | "window_pixels") {
                     let t = self.expr(&mut args[1], None, env)?;
-                    if !matches!(t,Ty::Ref(ref b,_) if matches!(&**b,Ty::Buffer(t)|Ty::Array(t,_)|Ty::Slice(t,_) if **t==Ty::Scalar(Scalar::U64)))
+                    let scalar = if n == "window_scene" { Scalar::U64 } else { Scalar::U32 };
+                    if !matches!(t,Ty::Ref(ref b,_) if matches!(&**b,Ty::Buffer(t)|Ty::Array(t,_)|Ty::Slice(t,_) if **t==Ty::Scalar(scalar)))
                     {
-                        return Err(error(l, "scene requires a borrow of U64 drawing commands"));
+                        return Err(error(l, if n == "window_scene" {
+                            "scene requires a borrow of U64 drawing commands"
+                        } else { "pixel presentation requires a borrow of U32 pixels" }));
                     }
                 }
                 for a in args
                     .iter_mut()
-                    .skip(if n == "window_scene" { 2 } else { 1 })
+                    .skip(if matches!(n, "window_scene" | "window_pixels") { 2 } else { 1 })
                 {
                     self.expect(a, &Ty::Scalar(Scalar::USize), env)?;
                 }
@@ -2599,7 +2604,7 @@ impl Check<'_> {
                 }
                 Ok(t)
             }
-            "sqrt" | "sin" | "cos" | "exp" | "log" | "abs" | "floor" | "ceil" | "trunc"
+            "sqrt" | "sin" | "cos" | "exp" | "log" | "log2" | "abs" | "floor" | "ceil" | "trunc"
             | "is_nan" | "is_finite" | "sign_bit" => {
                 arity(1)?;
                 let t = self.expr(&mut args[0], want.filter(|t| t.scalar().is_some()), env)?;
@@ -2611,6 +2616,16 @@ impl Check<'_> {
                 } else {
                     t
                 })
+            }
+            "fmod" | "ldexp" => {
+                arity(2)?;
+                let t = self.expr(&mut args[0], want.filter(|t| t.scalar().is_some()), env)?;
+                if !t.scalar().is_some_and(Scalar::float) {
+                    return Err(error(l, "floating operation requires F32/F64"));
+                }
+                let second = if n == "ldexp" { Ty::Scalar(Scalar::I32) } else { t.clone() };
+                self.expect(&mut args[1], &second, env)?;
+                Ok(t)
             }
             "assert" => {
                 arity(1)?;
@@ -2635,11 +2650,11 @@ impl Check<'_> {
                 self.expect(&mut args[0], &Ty::Str, env)?;
                 Ok(Ty::Slice(Box::new(Ty::Scalar(Scalar::U8)), false))
             }
-            "parse_decimal_f64" => {
+            "parse_decimal_f32" | "parse_decimal_f64" => {
                 arity(1)?;
                 self.expect(&mut args[0], &Ty::Slice(Box::new(Ty::Scalar(Scalar::U8)), false), env)?;
                 self.effect.alloc = true;
-                Ok(Ty::Scalar(Scalar::F64))
+                Ok(Ty::Scalar(if n == "parse_decimal_f32" { Scalar::F32 } else { Scalar::F64 }))
             }
             n if n.starts_with("wrapping_") || n.starts_with("saturating_") => {
                 arity(2)?;
@@ -2947,7 +2962,7 @@ impl Check<'_> {
 }
 pub(super) fn contextual_builtin(n: &str) -> bool {
     matches!(n,
-        "abi_fingerprint" | "cast_exact" | "parallel_for" | "parallel_map"
+        "abi_fingerprint" | "cast_exact" | "parallel_for" | "parallel_map" | "log2" | "fmod" | "ldexp"
         | "mutex" | "rwlock" | "mutex_clone" | "rwlock_clone" | "mutex_with" | "rw_read" | "rw_write"
         | "lock_poisoned" | "lock_clear_poison" | "sleep" | "yield_now" | "select" | "block_on"
         | "spawn_child" | "spawn_blocking" | "send_async" | "receive_async" | "executor" | "spawn"
@@ -2978,6 +2993,7 @@ pub fn builtin_name(n: &str) -> bool {
             "window_poll",
             "window_gpu",
             "window_scene",
+            "window_pixels",
             "window_input",
             "window_handle",
             "window_read",
@@ -3049,6 +3065,7 @@ pub fn builtin_name(n: &str) -> bool {
             "print",
             "utf8_bytes",
             "parse_decimal_f64",
+            "parse_decimal_f32",
         ]
         .contains(&n)
         || n.starts_with("wrapping_")

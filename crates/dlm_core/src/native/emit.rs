@@ -1188,6 +1188,7 @@ impl Emitter<'_> {
             "window_dpi"=>format!("dn_window_dpi(*{})",a(0)),
             "window_poll"=>format!("({{ {c} event;dn_window_poll(*{},{},event.data);event; }})",a(0),a(1)),
             "window_scene"=>{let(data,len)=storage(1);format!("dn_window_scene(*{},{data},{len},{},{},{},{})",a(0),a(2),a(3),a(4),a(5))},
+            "window_pixels"=>{let(data,len)=storage(1);format!("dn_window_pixels(*{},{data},{len},{},{})",a(0),a(2),a(3))},
             "array"=>format!("(({c}){{{{{}}}}})",v.join(",")),
             "push"=>{let Ty::Ref(t,_)=args[0].ty() else{unreachable!()};format!("dn_push_{}({},{})",key(t),a(0),a(1))},
             "buffer_aligned"=>format!("dn_aligned_{}({},{})",key(ret),a(0),a(1)),
@@ -1215,12 +1216,16 @@ impl Emitter<'_> {
             "write_le"|"write_be"=>{let s=types[0].scalar().unwrap();let(data,len)=storage(0);let val=if s.float(){format!("dn_{}_bits({})",if s==Scalar::F32{"f32"}else{"f64"},a(2))}else{format!("(uint64_t){}",a(2))};format!("(dn_binary_write({data},{len},{},{},{val},{}),0)",a(1),s.bits()/8,usize::from(n.ends_with("be")))},
             "bits"=>format!("dn_{}_bits({})",if args[0].ty()==&Ty::Scalar(Scalar::F32){"f32"}else{"f64"},a(0)),"from_bits"=>format!("dn_{}_from_bits({})",if ret==&Ty::Scalar(Scalar::F32){"f32"}else{"f64"},a(0)),
             "nan"=>format!("(({c})NAN)"),"infinity"=>format!("(({c})INFINITY)"),
-            "sqrt"|"sin"|"cos"|"exp"|"log"|"abs"|"floor"|"ceil"|"trunc"=>format!("{}{}({})",if n=="abs"{"fabs"}else{n},if ret==&Ty::Scalar(Scalar::F32){"f"}else{""},a(0)),
+            "sqrt"|"sin"|"cos"|"exp"|"log"|"log2"|"abs"|"floor"|"ceil"|"trunc"=>format!("{}{}({})",if n=="abs"{"fabs"}else{n},if ret==&Ty::Scalar(Scalar::F32){"f"}else{""},a(0)),
+            "fmod"|"ldexp"=>format!("{n}{}({},{})",if ret==&Ty::Scalar(Scalar::F32){"f"}else{""},a(0),a(1)),
             "is_nan"=>format!("isnan({})",a(0)),"is_finite"=>format!("isfinite({})",a(0)),"sign_bit"=>format!("(signbit({})!=0)",a(0)),
             "assert"=>format!("(dn_assert({}),0)",a(0)),
             "print"=>match args[0].ty(){Ty::Str=>format!("(fwrite({}.data,1,{}.len,stdout),fputc('\\n',stdout),0)",a(0),a(0)),Ty::Bool=>format!("(puts({}?\"true\":\"false\"),0)",a(0)),Ty::Scalar(s) if s.float()=>format!("dn_print_f64((double){})",a(0)),Ty::Scalar(s) if s.signed()=>format!("(printf(\"%\" PRId64 \"\\n\",(int64_t){}),0)",a(0)),_=>format!("(printf(\"%\" PRIu64 \"\\n\",(uint64_t){}),0)",a(0))},
             "utf8_bytes"=>format!("(({c}){{{}.data,{}.len}})",a(0),a(0)),
-            "parse_decimal_f64"=>{let(data,len)=storage(0);format!("dn_parse_decimal_f64({data},{len})")},
+            "parse_decimal_f32"|"parse_decimal_f64"=>{
+                let(data,len)=storage(0);
+                format!("(({c})dn_parse_decimal({data},{len},{}))",if n=="parse_decimal_f32"{"true"}else{"false"})
+            },
             n if n.starts_with("wrapping_")||n.starts_with("saturating_")=>{let mode=if n.starts_with("wrapping_"){"wrap"}else{"sat"};format!("dn_{}_{}_{}({},{})",ret.scalar().unwrap().name(),mode,n.split('_').nth(1).unwrap(),a(0),a(1))},
             _=>unreachable!("verified native operation {n}")
         }
@@ -1410,6 +1415,7 @@ fn abi_signature(f: &Function, name: &str) -> String {
 /// adapter reuses the existing GUI runtime; instances own their application data.
 pub fn emit(m: &Mir, executable: bool) -> String {
     let gui = all_types(m).contains(&Ty::Window);
+    let os = m.unit.functions.iter().any(|f| f.library.as_deref() == Some("dlm.os.v1"));
     let http = m.unit.functions.iter().any(|f| f.library.as_deref() == Some("dlm.http.v1"));
     let network = http || m.unit.functions.iter().any(|f| matches!(f.library.as_deref(), Some("dlm.net.v1" | "dlm.nodes.v1")));
     let ordinary = super::bridge::lower(&m.unit).expect("verified ordinary bridge");
@@ -1445,6 +1451,9 @@ pub fn emit(m: &Mir, executable: bool) -> String {
     }
     out.push_str(RUNTIME);
     out.push_str(include_str!("concurrent.c"));
+    if os {
+        out.push_str(include_str!("os.c"));
+    }
     out.push_str(include_str!("parallel.c"));
     if all_types(m).contains(&Ty::DbPool) || m.unit.functions.iter().any(|f| f.library.as_deref() == Some("dlm.db.v1")) {
         out.push_str(include_str!("database.c"));
@@ -1653,7 +1662,11 @@ pub fn emit(m: &Mir, executable: bool) -> String {
             .find(|f| f.name == "main" && f.body.is_some())
         {
             let call = if f.async_ {format!("dn_block_on_{}({}())",key(&f.ret),cname(&f.name))} else {format!("{}()",cname(&f.name))};
-            out.push_str(&format!("int main(void){{(void)dlm_native_thread_init();dn_boundary b={{0}};jmp_buf dn_jump;b.jump=&dn_jump;b.foreign_marker=dn_foreign_context;dn_current=&b;dn_fp_begin(&b);if(setjmp(dn_jump)){{dn_boundary_end(&b,1);fprintf(stderr,\"DLM native error: %s\\n\",dn_error);return 1;}}(void){call};dn_boundary_end(&b,0);(void)dlm_native_runtime_shutdown();return 0;}}\n"));
+            let signature=if os {"int main(int argc,char **argv)"}else{"int main(void)"};
+            let begin=if os {"dno_process_begin(argc,argv);"}else{""};
+            let end=if os {"dno_process_end();"}else{""};
+            let execute=if f.ret==Ty::Unit {format!("(void){call};int status=0;")}else{format!("int status={call};")};
+            out.push_str(&format!("{signature}{{(void)dlm_native_thread_init();dn_boundary b={{0}};jmp_buf dn_jump;b.jump=&dn_jump;b.foreign_marker=dn_foreign_context;dn_current=&b;dn_fp_begin(&b);if(setjmp(dn_jump)){{dn_boundary_end(&b,1);{end}fprintf(stderr,\"DLM native error: %s\\n\",dn_error);return 1;}}{begin}{execute}{end}dn_boundary_end(&b,0);(void)dlm_native_runtime_shutdown();return status;}}\n"));
         } else {
             out.push_str("int main(void){return 0;}\n");
         }

@@ -3,6 +3,13 @@
 use super::*;
 use std::cell::RefCell;
 use std::rc::Rc;
+
+#[cfg_attr(unix, link(name = "m"))]
+unsafe extern "C" {
+    fn ldexp(value: f64, exponent: i32) -> f64;
+    fn ldexpf(value: f32, exponent: i32) -> f32;
+}
+
 pub(super) type Cell = Rc<RefCell<Value>>;
 pub struct WindowObject {
     table: Rc<RefCell<crate::window::WindowTable>>,
@@ -289,7 +296,10 @@ impl<'a> Vm<'a> {
     pub fn run(&mut self) -> Result<(), String> {
         if self.mir.unit.functions.iter().any(|f| f.name == "main") {
             let value=self.call("main", vec![])?;
-            if let Value::Future(future)=value {super::concurrent::block_on(self,future)?;}
+            let value=if let Value::Future(future)=value {super::concurrent::block_on(self,future)?} else {value};
+            if let Value::I(code)=value {
+                if code!=0 { return Err(format!("native main returned exit code {code}")); }
+            }
         }
         Ok(())
     }
@@ -676,7 +686,7 @@ impl<'a> Vm<'a> {
                 })))
             }
             "window_resize" | "window_focus" | "window_dpi" | "window_poll" | "window_gpu"
-            | "window_scene" | "window_input" | "window_handle" | "window_read" => {
+            | "window_scene" | "window_pixels" | "window_input" | "window_handle" | "window_read" => {
                 let Value::Ref(c) = &v[0] else { unreachable!() };
                 let Value::Window(w) = c.borrow().clone() else {
                     unreachable!()
@@ -731,6 +741,21 @@ impl<'a> Vm<'a> {
                     }
                     "window_gpu" => {
                         self.windows.borrow_mut().gpu(id)?;
+                        Ok(Value::Unit)
+                    }
+                    "window_pixels" => {
+                        let (data, start, len) = self.storage(v[1].clone())?;
+                        let (w,h) = (v[2].unsigned()? as usize, v[3].unsigned()? as usize);
+                        if w==0 || h==0 || w>16384 || h>16384 || w.checked_mul(h)!=Some(len)
+                            || self.windows.borrow_mut().is_gpu(id)? {
+                            return Err("invalid software window pixel buffer".into());
+                        }
+                        let mut pixels=Vec::with_capacity(len+2);
+                        pixels.extend([w as u128,h as u128]);
+                        for item in &data.borrow()[start..start+len] {
+                            pixels.push((u128::from(item.borrow().unsigned()? & 0x00ff_ffff)<<8)|255);
+                        }
+                        self.windows.borrow_mut().present(id,&pixels)?;
                         Ok(Value::Unit)
                     }
                     _ => {
@@ -977,6 +1002,31 @@ impl<'a> Vm<'a> {
             } else {
                 Value::F(f64::INFINITY)
             }),
+            "log2" | "fmod" | "ldexp" => {
+                // Use the operand precision, including a single rounding for subnormals.
+                let exponent = || match &v[1] {
+                    Value::I(exponent) => *exponent as i32,
+                    _ => unreachable!("checked I32 exponent"),
+                };
+                match v[0] {
+                    Value::F32(bits) => {
+                        let x = f32::from_bits(bits);
+                        let result = match n {
+                            "log2" => x.log2(),
+                            "fmod" => x % (v[1].number()? as f32),
+                            // The platform libm scales and rounds even at the exponent limits.
+                            _ => unsafe { ldexpf(x, exponent()) },
+                        };
+                        Ok(Value::F32(result.to_bits()))
+                    }
+                    Value::F(x) => Ok(Value::F(match n {
+                        "log2" => x.log2(),
+                        "fmod" => x % v[1].number()?,
+                        _ => unsafe { ldexp(x, exponent()) },
+                    })),
+                    _ => unreachable!("checked floating operand"),
+                }
+            }
             "sqrt" | "sin" | "cos" | "exp" | "log" | "abs" | "floor" | "ceil" | "trunc"
             | "is_nan" | "is_finite" | "sign_bit" => {
                 let x = v[0].number()?;
@@ -1029,21 +1079,25 @@ impl<'a> Vm<'a> {
                     n,
                 ))
             }
-            "parse_decimal_f64" => {
+            "parse_decimal_f32" | "parse_decimal_f64" => {
+                let single = n=="parse_decimal_f32";
+                let invalid=if single {Value::F32(f32::NAN.to_bits())} else {Value::F(f64::NAN)};
                 let (data, start, len) = self.storage(v[0].clone())?;
                 if len == 0 || len > 16 * 1024 * 1024 {
-                    return Ok(Value::F(f64::NAN));
+                    return Ok(invalid);
                 }
                 let mut bytes = Vec::with_capacity(len);
                 for c in &data.borrow()[start..start + len] {
                     let b = c.borrow().unsigned()? as u8;
                     if !matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E') {
-                        return Ok(Value::F(f64::NAN));
+                        return Ok(invalid);
                     }
                     bytes.push(b);
                 }
-                let value = std::str::from_utf8(&bytes).ok().and_then(|s| s.parse::<f64>().ok());
-                Ok(Value::F(value.unwrap_or(f64::NAN)))
+                let text=std::str::from_utf8(&bytes).map_err(|e|e.to_string())?;
+                Ok(if single {
+                    text.parse::<f32>().map(|v|Value::F32(v.to_bits())).unwrap_or(invalid)
+                } else { text.parse::<f64>().map(Value::F).unwrap_or(invalid) })
             }
             n if n.starts_with("wrapping_") || n.starts_with("saturating_") => binary(
                 match n.split('_').nth(1).unwrap() {

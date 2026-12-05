@@ -58,6 +58,39 @@ static double dn_window_dpi(dn_window *w){dn_window_live(w);dn_ui_guard guard;dn
 static void dn_window_poll(dn_window *w,size_t ms,uint64_t event[4]){dn_window_live(w);dn_ui_guard guard;dn_ui_begin(&guard);if(dvw_wins[w->id-1].gpu)dn_ui_save_gl(&guard);dv_region region;dv_region_enter(&region);DV *r=dvb_win_poll(dv_nat(w->id),dv_nat(ms));int ok=dn_ui_ok(r);if(ok)for(size_t i=0;i<4;i++)event[i]=(uint64_t)r->u.res.v->u.nv.d[i];dv_region_leave(&region,0);dn_ui_end(&guard);if(!ok)dn_fail(dn_ui_message);}
 static uint8_t dn_window_scene(dn_window *w,const uint64_t *scene,size_t count,size_t width,size_t height,size_t num,size_t den){dn_window_live(w);dn_ui_guard guard;dn_ui_begin(&guard);if(dvw_wins[w->id-1].gpu)dn_ui_save_gl(&guard);dv_region region;dv_region_enter(&region);nat_t *items=dv_alloc(dn_size(count,sizeof(nat_t)));for(size_t i=0;i<count;i++)items[i]=scene[i];DV *commands=dv_new(DV_NVEC);commands->u.nv.d=items;commands->u.nv.n=count;DV *r=dvb_win_present_scene(dv_nat(w->id),commands,dv_nat(width),dv_nat(height),dv_nat(num),dv_nat(den));int ok=dn_ui_ok(r);dv_region_leave(&region,0);dn_ui_end(&guard);if(!ok)dn_fail(dn_ui_message);return 0;}
 
+static uint8_t dn_window_pixels(dn_window *w,const uint32_t *pixels,size_t count,size_t width,size_t height){
+    dn_window_live(w);
+    if(!pixels||!width||!height||width>16384||height>16384||width*height!=count)
+        dn_fail("invalid window pixel buffer");
+    dn_ui_guard guard;
+    dn_ui_begin(&guard);
+    dvw_win *window=&dvw_wins[w->id-1];
+    if(window->gpu) dn_fail("pixel presentation requires a software window");
+#if defined(_WIN32)
+    if(window->pw!=(int)width||window->ph!=(int)height||!window->pix){
+        uint32_t *next=realloc(window->pix,dn_size(count,sizeof *next));
+        if(!next) dn_fail("cannot allocate window backbuffer");
+        window->pix=next;
+        window->pw=(int)width;
+        window->ph=(int)height;
+    }
+    memcpy(window->pix,pixels,dn_size(count,sizeof *pixels));
+    InvalidateRect(window->hwnd,0,FALSE);
+    UpdateWindow(window->hwnd);
+#else
+    if(window->depth!=24&&window->depth!=32) dn_fail("unsupported window pixel depth");
+    void *image=dvw_XCreateImage(window->dpy,window->visual,(unsigned)window->depth,2,0,
+        (char*)pixels,(unsigned)width,(unsigned)height,32,0);
+    if(!image) dn_fail("cannot create window image");
+    dvw_XPutImage(window->dpy,window->win,window->gc,image,0,0,0,0,(unsigned)width,(unsigned)height);
+    dvw_XFlush(window->dpy);
+    *(char**)((char*)image+16)=NULL;
+    dvw_XFree(image);
+#endif
+    dn_ui_end(&guard);
+    return 0;
+}
+
 static void dn_legacy_shutdown(void){dgl_fbo_ok=-1;
 #ifdef _WIN32
  if(dvw_class){UnregisterClassW(dvw_class_name,dvw_instance);dvw_class=0;}if(dgl_lib){FreeLibrary(dgl_lib);dgl_lib=0;}

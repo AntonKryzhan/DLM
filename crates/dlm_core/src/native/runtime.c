@@ -91,7 +91,7 @@ static uint32_t dn_f32_bits(float x){uint32_t b;memcpy(&b,&x,4);return b;}
 static uint64_t dn_f64_bits(double x){uint64_t b;memcpy(&b,&x,8);return b;}
 static float dn_f32_from_bits(uint32_t b){float x;memcpy(&x,&b,4);return x;}
 static double dn_f64_from_bits(uint64_t b){double x;memcpy(&x,&b,8);return x;}
-static double dn_parse_decimal_f64(const uint8_t *bytes,size_t len) {
+static double dn_parse_decimal(const uint8_t *bytes,size_t len,bool single) {
     if (!len || len>16777216) return NAN;
     for (size_t i=0;i<len;i++) {
         uint8_t c=bytes[i];
@@ -105,13 +105,16 @@ static double dn_parse_decimal_f64(const uint8_t *bytes,size_t len) {
     double value=NAN;
 #ifdef _WIN32
     _locale_t locale=_create_locale(LC_NUMERIC,"C");
-    if (locale) { value=_strtod_l(text,&end,locale); _free_locale(locale); }
+    if (locale) {
+        value=single?(double)_strtof_l(text,&end,locale):_strtod_l(text,&end,locale);
+        _free_locale(locale);
+    }
 #else
     locale_t locale=newlocale(LC_NUMERIC_MASK,"C",(locale_t)0);
     if (locale) {
         locale_t previous=uselocale(locale);
         if (previous) {
-            value=strtod(text,&end);
+            value=single?(double)strtof(text,&end):strtod(text,&end);
             uselocale(previous);
         }
         freelocale(locale);
