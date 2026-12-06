@@ -685,6 +685,7 @@ impl<'a> Vm<'a> {
                     id,
                 })))
             }
+            "window_surface" => Err("window_surface requires compiled native execution".into()),
             "window_resize" | "window_focus" | "window_dpi" | "window_poll" | "window_gpu"
             | "window_scene" | "window_pixels" | "window_input" | "window_handle" | "window_read" | "window_key_events" => {
                 let Value::Ref(c) = &v[0] else { unreachable!() };

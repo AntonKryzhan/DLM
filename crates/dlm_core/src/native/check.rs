@@ -2026,7 +2026,7 @@ impl Check<'_> {
                 Ok(Ty::Window)
             }
             "window_resize" | "window_focus" | "window_dpi" | "window_poll" | "window_gpu"
-            | "window_scene" | "window_pixels" | "window_input" | "window_handle" | "window_read" | "window_key_events" => {
+            | "window_scene" | "window_pixels" | "window_input" | "window_handle" | "window_surface" | "window_read" | "window_key_events" => {
                 let count = match n {
                     "window_resize" => 3,
                     "window_poll" => 2,
@@ -2036,6 +2036,9 @@ impl Check<'_> {
                     _ => 1,
                 };
                 arity(count)?;
+                if n == "window_surface" && env.unsafe_ == 0 {
+                    return Err(error(l, "window_surface requires unsafe and the native window lifetime contract"));
+                }
                 self.expect(&mut args[0], &Ty::Ref(Box::new(Ty::Window), false), env)?;
                 if matches!(n, "window_scene" | "window_pixels") {
                     let t = self.expr(&mut args[1], None, env)?;
@@ -2062,6 +2065,8 @@ impl Check<'_> {
                     Ty::Scalar(Scalar::F64)
                 } else if n == "window_handle" {
                     Ty::Scalar(Scalar::USize)
+                } else if n == "window_surface" {
+                    Ty::Array(Box::new(Ty::Scalar(Scalar::USize)), 5)
                 } else if n == "window_read" {
                     Ty::Buffer(Box::new(Ty::Scalar(Scalar::U64)))
                 } else if n == "window_poll" {
@@ -3019,6 +3024,7 @@ pub fn builtin_name(n: &str) -> bool {
             "window_pixels",
             "window_input",
             "window_handle",
+            "window_surface",
             "window_read",
             "thread_bind",
             "thread_get",

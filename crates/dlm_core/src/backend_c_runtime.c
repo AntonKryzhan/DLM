@@ -9807,6 +9807,8 @@ static DV *dvw_pop(dvw_win *x) {
 static void *dvw_x11;
 #define DVW_FN(ret, name, args) static ret (*dvw_##name) args
 DVW_FN(void *, XOpenDisplay, (const char *));
+DVW_FN(int, XInitThreads, (void));
+static int dvw_x11_threads;
 DVW_FN(int, XDefaultScreen, (void *));
 DVW_FN(unsigned long, XRootWindow, (void *, int));
 DVW_FN(unsigned long, XBlackPixel, (void *, int));
@@ -9862,6 +9864,8 @@ static int dvw_load(void) {
     DVW_OPT(XSetICFocus); DVW_OPT(XDestroyIC); DVW_OPT(XFilterEvent); DVW_OPT(Xutf8LookupString); DVW_OPT(XChangeProperty);
     DVW_OPT(XUnsetICFocus); DVW_OPT(XkbKeycodeToKeysym); DVW_OPT(XkbSetDetectableAutoRepeat);
 #undef DVW_OPT
+    *(void **)(&dvw_XInitThreads) = dlsym(h, "XInitThreads");
+    dvw_x11_threads = dvw_XInitThreads && dvw_XInitThreads();
     if (!dvw_XSetLocaleModifiers || !dvw_XOpenIM || !dvw_XCreateIC || !dvw_XFilterEvent || !dvw_Xutf8LookupString) dvw_XOpenIM = 0;
     dvw_x11 = h;
     return 1;

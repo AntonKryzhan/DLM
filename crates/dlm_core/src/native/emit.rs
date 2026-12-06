@@ -1194,6 +1194,7 @@ impl Emitter<'_> {
             "window_input"=>format!("dn_window_input(*{},{},{},{},{})",a(0),a(1),a(2),a(3),a(4)),
             "window_key_events"=>format!("dn_window_key_events(*{})",a(0)),
             "window_handle"=>format!("dn_window_handle(*{})",a(0)),
+            "window_surface"=>format!("({{ {c} surface;dn_window_surface(*{},surface.data);surface; }})",a(0)),
             "window_read"=>format!("({{ {c} image={{0}};image.data=dn_window_read(*{},&image.len);image.cap=image.len;image; }})",a(0)),
             "window_dpi"=>format!("dn_window_dpi(*{})",a(0)),
             "window_poll"=>format!("({{ {c} event;dn_window_poll(*{},{},event.data);event; }})",a(0),a(1)),

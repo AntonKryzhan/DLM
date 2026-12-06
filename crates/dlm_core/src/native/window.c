@@ -124,6 +124,19 @@ static size_t dn_window_handle(dn_window *w){dn_window_live(w);
  return (size_t)dvw_wins[w->id-1].win;
 #endif
 }
+static void dn_window_surface(dn_window *w,size_t info[5]){
+    dn_window_live(w);
+    dvw_win *window=&dvw_wins[w->id-1];
+    if(window->gpu) dn_fail("window already presents with OpenGL");
+#ifdef _WIN32
+    info[0]=1; info[1]=(size_t)(uintptr_t)dvw_instance; info[2]=(size_t)(uintptr_t)window->hwnd;
+#else
+    if(!dvw_x11_threads) dn_fail("Xlib thread support is unavailable");
+    info[0]=2; info[1]=(size_t)(uintptr_t)window->dpy; info[2]=(size_t)window->win;
+#endif
+    info[3]=window->w>0?(size_t)window->w:0;
+    info[4]=window->h>0?(size_t)window->h:0;
+}
 static uint64_t *dn_window_read(dn_window *w,size_t *count){dn_window_live(w);dn_ui_guard guard;dn_ui_begin(&guard);dn_ui_save_gl(&guard);dv_region region;dv_region_enter(&region);DV *r=dvb_win_read(dv_nat(w->id));int ok=dn_ui_ok(r);uint64_t *out=NULL;if(ok){*count=r->u.res.v->u.nv.n;out=dn_allocate(dn_size(*count,sizeof *out));for(size_t i=0;i<*count;i++)out[i]=(uint64_t)r->u.res.v->u.nv.d[i];}dv_region_leave(&region,0);dn_ui_end(&guard);if(!ok)dn_fail(dn_ui_message);return out;}
 #ifdef _WIN32
 static LRESULT dn_ui_call_host(WNDPROC proc,HWND h,UINT m,WPARAM wp,LPARAM lp){
