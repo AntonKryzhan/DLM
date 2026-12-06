@@ -562,6 +562,7 @@ impl Parser {
             "Executor" => return Ok(Ty::Executor),
             "DbPool" => return Ok(Ty::DbPool),
             "OpaqueHandle" => return Ok(Ty::Handle),
+            "RawFnPtr" => return Ok(Ty::RawFnPtr),
             "AtomicBool" => return Ok(Ty::Atomic(Box::new(Ty::Bool))),
             "AtomicU32" => return Ok(Ty::Atomic(Box::new(Ty::Scalar(Scalar::U32)))),
             "AtomicU64" => return Ok(Ty::Atomic(Box::new(Ty::Scalar(Scalar::U64)))),

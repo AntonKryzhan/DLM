@@ -16,6 +16,7 @@ pub fn c_type(t: &Ty) -> String {
         Ty::Sender(_) | Ty::Receiver(_) => "dn_endpoint *".into(),
         Ty::Resource(..) => format!("dn_t_{} *", key(t)),
         Ty::Handle => "void *".into(),
+        Ty::RawFnPtr => "dn_raw_fn_ptr".into(),
         Ty::Record(n) => format!("dn_r_{n}"),
         Ty::Ptr(t) | Ty::NonNull(t) | Ty::BorrowedPtr(t) | Ty::Boxed(t) => {
             format!("{} *", c_type(t))
@@ -47,6 +48,7 @@ fn key(t: &Ty) -> String {
         Ty::Bool => "b".into(),
         Ty::Unit => "v".into(),
         Ty::Handle => "h".into(),
+        Ty::RawFnPtr => "raw_fn".into(),
         Ty::Str => "str".into(),
         Ty::Split(t) => format!("split_{}", key(t)),
         Ty::Window => "window".into(),
@@ -1061,8 +1063,15 @@ impl Emitter<'_> {
             return format!("({{ {prefix}dn_spawn_{name}({}); }})",values.join(","));
         }
         if n == "call_trusted" {
-            let (prefix, values) = self.seq(&args[1..]);
-            let call = format!("({})({})", values[0], values[1..].join(","));
+            let (mut prefix, values) = self.seq(&args[1..]);
+            let target = &values[0];
+            let callable = if *args[1].ty() == Ty::RawFnPtr {
+                writeln!(prefix, "if(!{target})dn_fail(\"null foreign function pointer\");").unwrap();
+                format!("(({}){target})", c_type(args[0].ty()))
+            } else {
+                target.clone()
+            };
+            let call = format!("({callable})({})", values[1..].join(","));
             return if *ret == Ty::Unit {
                 format!("({{ {prefix}{call};dn_fp_default();0; }})")
             } else {
@@ -1207,6 +1216,7 @@ impl Emitter<'_> {
             "into_raw"=>format!("({{ {}(&{});{}; }})",retain_name(args[0].ty()),a(0),a(0)),
             "from_raw"=>if check::has_affinity(ret,&self.mir.unit.records){format!("({{ {c} dn_raw=dn_nonnull((void*){});dn_affinity_{}(&dn_raw);dn_raw; }})",a(0),key(ret))}else{format!("(({c})dn_nonnull((void*){}))",a(0))},
             "handle"=>format!("((void*){})",a(0)),"handle_ptr"=>format!("(({c}){})",a(0)),"address"=>format!("((size_t)(uintptr_t){})",a(0)),
+            "fn_ptr_cast"=>format!("({{ if(!{})dn_fail(\"null foreign function pointer\");({c}){}; }})",a(0),a(0)),
             "atomic"=>{if let Ty::Atomic(t)=ret{if **t==Ty::Scalar(Scalar::F32){format!("dn_f32_bits({})",a(0))}else{a(0)}}else{unreachable!()}},
             "atomic_load"|"atomic_store"|"atomic_exchange"|"atomic_compare_exchange"|"atomic_is_lock_free"=>{let Ty::Ref(t,_)=args[0].ty() else{unreachable!()};let Ty::Atomic(t)=&**t else{unreachable!()};let fl=**t==Ty::Scalar(Scalar::F32);let val=|i:usize|if fl{format!("dn_f32_bits({})",a(i))}else{a(i)};let raw=match n{"atomic_load"=>format!("atomic_load_explicit({},{})",a(0),a(1)),"atomic_store"=>format!("(atomic_store_explicit({},{},{}),0)",a(0),val(1),a(2)),"atomic_exchange"=>format!("atomic_exchange_explicit({},{},{})",a(0),val(1),a(2)),"atomic_compare_exchange"=>format!("({{ {} dn_expected={};atomic_compare_exchange_strong_explicit({},&dn_expected,{},{},{}); }})",if fl{"uint32_t".into()}else{c_type(t)},val(1),a(0),val(2),a(3),a(4)),_=>format!("atomic_is_lock_free({})",a(0))};if fl&&(n=="atomic_load"||n=="atomic_exchange"){format!("dn_f32_from_bits({raw})")}else{raw}},
             "simd_splat"=>{let Ty::Simd(_,lanes)=ret else{unreachable!()};format!("({{ {c} dn_v;for(size_t dn_i=0;dn_i<{lanes};dn_i++)dn_v.data[dn_i]={};dn_v; }})",a(0))},
@@ -1718,6 +1728,9 @@ pub fn header(m: &Mir) -> String {
         }
     }
     let mut out=String::from("#ifndef DLM_NATIVE_APPLICATION_H\n#define DLM_NATIVE_APPLICATION_H\n#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n#ifdef __cplusplus\n#include <atomic>\n#define DN_HEADER_ATOMIC(T) std::atomic<T>\n#define DN_HEADER_ASSERT static_assert\n#else\n#include <stdatomic.h>\n#define DN_HEADER_ATOMIC(T) _Atomic(T)\n#define DN_HEADER_ASSERT _Static_assert\n#endif\ntypedef struct dn_utf8 {const uint8_t *data;size_t len;} dn_utf8;\ntypedef struct dn_window dn_window;\n");
+    if all.contains(&Ty::RawFnPtr) {
+        out.push_str("typedef void (*dn_raw_fn_ptr)(void);\n");
+    }
     for r in &m.unit.records {
         writeln!(
             out,

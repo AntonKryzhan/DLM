@@ -35,6 +35,8 @@ _Static_assert(FLT_RADIX==2 && FLT_MANT_DIG==24 && DBL_MANT_DIG==53,"native IEEE
 _Static_assert(ATOMIC_BOOL_LOCK_FREE==2 && ATOMIC_INT_LOCK_FREE==2 && ATOMIC_LLONG_LOCK_FREE==2,"native x64 atomic profile requires lock-free 32/64-bit integers");
 _Static_assert(INT64_MIN==(-INT64_MAX-1),"native two's complement profile");
 typedef struct dn_utf8 { const uint8_t *data; size_t len; } dn_utf8;
+typedef void (*dn_raw_fn_ptr)(void);
+_Static_assert(sizeof(dn_raw_fn_ptr)==8 && _Alignof(dn_raw_fn_ptr)==8,"native function pointer ABI");
 typedef struct dn_mem dn_mem;
 typedef volatile struct dn_boundary dn_boundary;
 struct dn_mem {dn_mem *prev,*next;dn_boundary *scope;size_t bytes,alignment;void *raw;void(*finalize)(void*);max_align_t align;};

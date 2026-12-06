@@ -303,6 +303,7 @@ pub(super) fn layout_ty(
         | Ty::NonNull(_)
         | Ty::BorrowedPtr(_)
         | Ty::Handle
+        | Ty::RawFnPtr
         | Ty::FnPtr(..) => (8, 8),
         Ty::Atomic(t) => layout_ty(t, r, layouts, stack)?,
         Ty::ThreadBound(t) => {
@@ -443,6 +444,7 @@ pub(super) fn abi(t: &Ty, records: &[Record]) -> bool {
         | Ty::Bool
         | Ty::Unit
         | Ty::Handle
+        | Ty::RawFnPtr
         | Ty::Ptr(_)
         | Ty::NonNull(_)
         | Ty::FnPtr(..) => true,
@@ -481,6 +483,7 @@ pub fn check(mut unit: Unit) -> Result<Mir, Vec<Diagnostic>> {
                 "ThreadBound",
                 "Resource",
                 "OpaqueHandle",
+                "RawFnPtr",
                 "Array",
                 "Buffer",
                 "Box",
@@ -1215,7 +1218,7 @@ impl Check<'_> {
                     }
                     Ty::Bool
                 } else if ["==", "!=", "<", ">", "<=", ">="].contains(&op.as_str()) {
-                    if matches!(at, Ty::Handle | Ty::Ptr(_) | Ty::NonNull(_))
+                    if matches!(at, Ty::Handle | Ty::RawFnPtr | Ty::Ptr(_) | Ty::NonNull(_))
                         && !matches!(op.as_str(), "==" | "!=")
                     {
                         return Err(error(
@@ -1225,7 +1228,7 @@ impl Check<'_> {
                     }
                     if !matches!(
                         at,
-                        Ty::Scalar(_) | Ty::Bool | Ty::Handle | Ty::Ptr(_) | Ty::NonNull(_)
+                        Ty::Scalar(_) | Ty::Bool | Ty::Handle | Ty::RawFnPtr | Ty::Ptr(_) | Ty::NonNull(_)
                     ) {
                         return Err(error(l, "comparison requires scalar operands"));
                     }
@@ -1810,7 +1813,12 @@ impl Check<'_> {
                     Box::new(contract.ret.clone()),
                 );
                 args[0].ty = Some(signature.clone());
-                self.expect(&mut args[1], &signature, env)?;
+                let target = self.expr(&mut args[1], Some(&signature), env)?;
+                if target == Ty::RawFnPtr {
+                    self.effect.fail = true;
+                } else if target != signature {
+                    return Err(error(l, format!("expected {}, got {}", signature.name(), target.name())));
+                }
                 self.effect.calls.insert(contract.name.clone());
                 if let Op::Call(op, _, a) = &args[1].op {
                     if op == "fn_ptr" {
@@ -2375,6 +2383,20 @@ impl Check<'_> {
                     Box::new(f.ret.clone()),
                 );
                 args[0].ty = Some(t.clone());
+                Ok(t)
+            }
+            "fn_ptr_cast" => {
+                arity(1)?;
+                if env.unsafe_ == 0 {
+                    return Err(error(l, "binding an external function pointer requires unsafe and an ABI contract"));
+                }
+                let t = type_arg()?;
+                if !matches!(t, Ty::FnPtr(..)) {
+                    return Err(error(l, "fn_ptr_cast requires a FnPtr type"));
+                }
+                validate_ty(&t, self.records, l)?;
+                self.expect(&mut args[0], &Ty::RawFnPtr, env)?;
+                self.effect.fail = true;
                 Ok(t)
             }
             "atomic" => {
@@ -3027,6 +3049,7 @@ pub fn builtin_name(n: &str) -> bool {
             "handle_ptr",
             "address",
             "fn_ptr",
+            "fn_ptr_cast",
             "call_trusted",
             "atomic",
             "atomic_load",

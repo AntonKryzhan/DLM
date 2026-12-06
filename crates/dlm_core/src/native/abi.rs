@@ -213,6 +213,7 @@ fn encode_ty(ty: &Ty, out: &mut String, records: &mut BTreeSet<String>) {
         | Ty::Window
         | Ty::Executor
         | Ty::DbPool
+        | Ty::RawFnPtr
         | Ty::Handle => {
             out.push_str("value;");
             text(out, &ty.name());

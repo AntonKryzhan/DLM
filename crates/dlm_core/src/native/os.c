@@ -6,9 +6,52 @@
 #include <shellapi.h>
 #include <wchar.h>
 #else
+#include <dlfcn.h>
 #include <dirent.h>
 #include <unistd.h>
 #endif
+
+void *dlm_os_system_library_open(const uint8_t *name, size_t count) {
+    if (!name || !count || count > 255) return NULL;
+    for (size_t i = 0; i < count; ++i) {
+        uint8_t ch = name[i];
+        if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+              (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-')) return NULL;
+    }
+#if defined(_WIN32)
+    if (name[count - 1] == '.') return NULL;
+    wchar_t file[256];
+    for (size_t i = 0; i < count; ++i) file[i] = (wchar_t)name[i];
+    file[count] = 0;
+    return LoadLibraryExW(file, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+#else
+    char file[256];
+    memcpy(file, name, count);
+    file[count] = 0;
+    return dlopen(file, RTLD_NOW | RTLD_LOCAL);
+#endif
+}
+
+dn_raw_fn_ptr dlm_os_library_procedure(void *library, const uint8_t *name, size_t count) {
+    if (!library || !name || !count || count > 255 || memchr(name, 0, count)) return NULL;
+    char symbol[256];
+    memcpy(symbol, name, count);
+    symbol[count] = 0;
+#if defined(_WIN32)
+    return (dn_raw_fn_ptr)GetProcAddress((HMODULE)library, symbol);
+#else
+    return (dn_raw_fn_ptr)dlsym(library, symbol);
+#endif
+}
+
+void dlm_os_library_close(void *library) {
+    if (!library) return;
+#if defined(_WIN32)
+    FreeLibrary((HMODULE)library);
+#else
+    dlclose(library);
+#endif
+}
 
 static int dno_argc;
 #if defined(_WIN32)
