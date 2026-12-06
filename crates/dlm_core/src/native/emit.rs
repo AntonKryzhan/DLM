@@ -1183,6 +1183,7 @@ impl Emitter<'_> {
             "window_attach"=>format!("dn_window_create(2,{},(dn_utf8){{0}},{},{})",a(0),a(1),a(2)),
             "window_resize"|"window_focus"|"window_gpu"=>format!("dn_window_action(*{}, {}, {}, {})",a(0),if n=="window_resize"{0}else if n=="window_focus"{1}else{2},if n=="window_resize"{a(1)}else{"0".into()},if n=="window_resize"{a(2)}else{"0".into()}),
             "window_input"=>format!("dn_window_input(*{},{},{},{},{})",a(0),a(1),a(2),a(3),a(4)),
+            "window_key_events"=>format!("dn_window_key_events(*{})",a(0)),
             "window_handle"=>format!("dn_window_handle(*{})",a(0)),
             "window_read"=>format!("({{ {c} image={{0}};image.data=dn_window_read(*{},&image.len);image.cap=image.len;image; }})",a(0)),
             "window_dpi"=>format!("dn_window_dpi(*{})",a(0)),

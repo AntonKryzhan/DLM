@@ -2018,7 +2018,7 @@ impl Check<'_> {
                 Ok(Ty::Window)
             }
             "window_resize" | "window_focus" | "window_dpi" | "window_poll" | "window_gpu"
-            | "window_scene" | "window_pixels" | "window_input" | "window_handle" | "window_read" => {
+            | "window_scene" | "window_pixels" | "window_input" | "window_handle" | "window_read" | "window_key_events" => {
                 let count = match n {
                     "window_resize" => 3,
                     "window_poll" => 2,
@@ -2991,6 +2991,7 @@ pub fn builtin_name(n: &str) -> bool {
             "window_focus",
             "window_dpi",
             "window_poll",
+            "window_key_events",
             "window_gpu",
             "window_scene",
             "window_pixels",

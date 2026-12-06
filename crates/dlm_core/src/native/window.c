@@ -56,6 +56,24 @@ static void dn_window_retain(dn_window *volatile *p){if(*p)dn_detach(*p);}
 static uint8_t dn_window_action(dn_window *w,int action,size_t width,size_t height){dn_window_live(w);dn_ui_guard guard;dn_ui_begin(&guard);if(action==2||dvw_wins[w->id-1].gpu)dn_ui_save_gl(&guard);dv_region region;dv_region_enter(&region);DV *r=action==0?dvb_win_resize(dv_nat(w->id),dv_nat(width),dv_nat(height)):action==1?dvb_win_focus(dv_nat(w->id)):dvb_win_gpu(dv_nat(w->id));int ok=dn_ui_ok(r);dv_region_leave(&region,0);dn_ui_end(&guard);if(!ok)dn_fail(dn_ui_message);return 0;}
 static double dn_window_dpi(dn_window *w){dn_window_live(w);dn_ui_guard guard;dn_ui_begin(&guard);dv_region region;dv_region_enter(&region);DV *r=dvb_win_dpi(dv_nat(w->id));int ok=dn_ui_ok(r);double dpi=ok?r->u.res.v->u.f:0;dv_region_leave(&region,0);dn_ui_end(&guard);if(!ok)dn_fail(dn_ui_message);return dpi;}
 static void dn_window_poll(dn_window *w,size_t ms,uint64_t event[4]){dn_window_live(w);dn_ui_guard guard;dn_ui_begin(&guard);if(dvw_wins[w->id-1].gpu)dn_ui_save_gl(&guard);dv_region region;dv_region_enter(&region);DV *r=dvb_win_poll(dv_nat(w->id),dv_nat(ms));int ok=dn_ui_ok(r);if(ok)for(size_t i=0;i<4;i++)event[i]=(uint64_t)r->u.res.v->u.nv.d[i];dv_region_leave(&region,0);dn_ui_end(&guard);if(!ok)dn_fail(dn_ui_message);}
+static uint8_t dn_window_key_events(dn_window *w){
+    dn_window_live(w);
+    dn_ui_guard guard;dn_ui_begin(&guard);
+    dvw_win *window=&dvw_wins[w->id-1];
+    if(!window->key_events){
+        window->key_events=1;
+#ifndef _WIN32
+        window->event_mask|=(1L<<0)|(1L<<1)|(1L<<21);
+        dvw_XSelectInput(window->dpy,window->win,window->event_mask);
+        int supported=0;
+        if(dvw_XkbSetDetectableAutoRepeat && dvw_XkbSetDetectableAutoRepeat(window->dpy,1,&supported))
+            window->detectable_repeat=supported;
+        dvw_XFlush(window->dpy);
+#endif
+    }
+    dn_ui_end(&guard);
+    return 0;
+}
 static uint8_t dn_window_scene(dn_window *w,const uint64_t *scene,size_t count,size_t width,size_t height,size_t num,size_t den){dn_window_live(w);dn_ui_guard guard;dn_ui_begin(&guard);if(dvw_wins[w->id-1].gpu)dn_ui_save_gl(&guard);dv_region region;dv_region_enter(&region);nat_t *items=dv_alloc(dn_size(count,sizeof(nat_t)));for(size_t i=0;i<count;i++)items[i]=scene[i];DV *commands=dv_new(DV_NVEC);commands->u.nv.d=items;commands->u.nv.n=count;DV *r=dvb_win_present_scene(dv_nat(w->id),commands,dv_nat(width),dv_nat(height),dv_nat(num),dv_nat(den));int ok=dn_ui_ok(r);dv_region_leave(&region,0);dn_ui_end(&guard);if(!ok)dn_fail(dn_ui_message);return 0;}
 
 static uint8_t dn_window_pixels(dn_window *w,const uint32_t *pixels,size_t count,size_t width,size_t height){
@@ -98,7 +116,7 @@ static void dn_legacy_shutdown(void){dgl_fbo_ok=-1;
  if(dgl_lib){dlclose(dgl_lib);dgl_lib=0;}if(dvw_x11){dlclose(dvw_x11);dvw_x11=0;}
 #endif
 }
-static uint8_t dn_window_input(dn_window *w,size_t kind,size_t a,size_t b,size_t c){dn_window_live(w);if(kind<1||kind>9)dn_fail("invalid window event kind");dn_ui_guard guard;dn_ui_begin(&guard);dvw_push(&dvw_wins[w->id-1],kind,a,b,c);dn_ui_end(&guard);return 0;}
+static uint8_t dn_window_input(dn_window *w,size_t kind,size_t a,size_t b,size_t c){dn_window_live(w);dn_ui_guard guard;dn_ui_begin(&guard);dvw_win *window=&dvw_wins[w->id-1];if(kind<1||kind>(window->key_events?12u:9u))dn_fail("invalid window event kind");dvw_push(window,kind,a,b,c);dn_ui_end(&guard);return 0;}
 static size_t dn_window_handle(dn_window *w){dn_window_live(w);
 #ifdef _WIN32
  return (size_t)(uintptr_t)dvw_wins[w->id-1].hwnd;

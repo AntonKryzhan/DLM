@@ -9757,11 +9757,13 @@ static DV *dvb_vx_svg(DV *sv, DV *wv, DV *hv) {
  * 4 motion (x, y), 5 key (code point; function keys 0x10000 + keysym 0xFE00..0xFFFF, other
  * keys without text 0x110000 + keysym), 6 resize (w, h), 7 expose,
  * 8 wheel (x, y, 1 up / 2 down / 3 left / 4 right). v0.129: text input of any
- * script through the input method (X11 XIM, Win32 WM_CHAR with surrogate pairs). */
+ * script through the input method (X11 XIM, Win32 WM_CHAR with surrogate pairs).
+ * Key events add 10 down (key, repeat), 11 up (key) and 12 focus (focused). */
 #define DVW_MAX 64
 typedef struct { int used; int w, h; nat_t queue[64][4]; int qn;
     int borrowed; /* attached host surfaces are never destroyed here */
     int native_managed; /* a completed native owner handles error cleanup */
+    int key_events;
     /* v0.131: GPU presentation (win_gpu): textures, the last scene for repaints and win_read */
     int gpu; unsigned ramp, radial; nat_t *scene; size_t scene_n, scene_cap; nat_t sw, sh; dvy_scale ss;
     unsigned fbo, rb_color, rb_stencil; int fbo_w, fbo_h, samples;
@@ -9769,6 +9771,7 @@ typedef struct { int used; int w, h; nat_t queue[64][4]; int qn;
     HWND hwnd; WNDPROC host_proc; uint32_t *pix; int pw, ph; int closed; unsigned hs; HDC hdc; HGLRC glrc;
 #else
     void *dpy; unsigned long win, wm_delete; void *gc; void *visual; int depth, own_gc; void *im, *ic; unsigned long glwin, cmap; void *glctx;
+    long event_mask; int detectable_repeat;
 #endif
 } dvw_win;
 static int dgl_draw(dvw_win *x);
@@ -9815,6 +9818,7 @@ DVW_FN(int, XMapWindow, (void *, unsigned long));
 DVW_FN(int, XFlush, (void *));
 DVW_FN(int, XPending, (void *));
 DVW_FN(int, XNextEvent, (void *, void *));
+DVW_FN(int, XPeekEvent, (void *, void *));
 DVW_FN(void *, XDefaultVisual, (void *, int));
 DVW_FN(int, XDefaultDepth, (void *, int));
 DVW_FN(void *, XDefaultGC, (void *, int));
@@ -9827,6 +9831,8 @@ DVW_FN(unsigned long, XInternAtom, (void *, const char *, int));
 DVW_FN(int, XSetWMProtocols, (void *, unsigned long, unsigned long *, int));
 DVW_FN(int, XConnectionNumber, (void *));
 DVW_FN(int, XLookupString, (void *, char *, int, unsigned long *, void *));
+DVW_FN(unsigned long, XkbKeycodeToKeysym, (void *, unsigned char, int, int));
+DVW_FN(int, XkbSetDetectableAutoRepeat, (void *, int, int *));
 /* optional: input method, UTF-8 title */
 DVW_FN(char *, XSetLocaleModifiers, (const char *));
 DVW_FN(void *, XOpenIM, (void *, void *, char *, char *));
@@ -9834,6 +9840,7 @@ DVW_FN(int, XCloseIM, (void *));
 DVW_FN(void *, XCreateIC, (void *, ...));
 DVW_FN(char *, XGetICValues, (void *, ...));
 DVW_FN(void, XSetICFocus, (void *));
+DVW_FN(void, XUnsetICFocus, (void *));
 DVW_FN(void, XDestroyIC, (void *));
 DVW_FN(int, XFilterEvent, (void *, unsigned long));
 DVW_FN(int, Xutf8LookupString, (void *, void *, char *, int, unsigned long *, int *));
@@ -9846,13 +9853,14 @@ static int dvw_load(void) {
 #define DVW_SYM(name) if (!(*(void **)(&dvw_##name) = dlsym(h, #name))) return 0
     DVW_SYM(XOpenDisplay); DVW_SYM(XDefaultScreen); DVW_SYM(XRootWindow); DVW_SYM(XBlackPixel); DVW_SYM(XWhitePixel);
     DVW_SYM(XCreateSimpleWindow); DVW_SYM(XStoreName); DVW_SYM(XSelectInput); DVW_SYM(XMapWindow); DVW_SYM(XFlush);
-    DVW_SYM(XPending); DVW_SYM(XNextEvent); DVW_SYM(XDefaultVisual); DVW_SYM(XDefaultDepth); DVW_SYM(XDefaultGC);
+    DVW_SYM(XPending); DVW_SYM(XNextEvent); DVW_SYM(XPeekEvent); DVW_SYM(XDefaultVisual); DVW_SYM(XDefaultDepth); DVW_SYM(XDefaultGC);
     DVW_SYM(XCreateImage); DVW_SYM(XPutImage); DVW_SYM(XFree); DVW_SYM(XDestroyWindow); DVW_SYM(XCloseDisplay);
     DVW_SYM(XInternAtom); DVW_SYM(XSetWMProtocols); DVW_SYM(XConnectionNumber); DVW_SYM(XLookupString);
 #undef DVW_SYM
 #define DVW_OPT(name) *(void **)(&dvw_##name) = dlsym(h, #name)
     DVW_OPT(XSetLocaleModifiers); DVW_OPT(XOpenIM); DVW_OPT(XCloseIM); DVW_OPT(XCreateIC); DVW_OPT(XGetICValues);
     DVW_OPT(XSetICFocus); DVW_OPT(XDestroyIC); DVW_OPT(XFilterEvent); DVW_OPT(Xutf8LookupString); DVW_OPT(XChangeProperty);
+    DVW_OPT(XUnsetICFocus); DVW_OPT(XkbKeycodeToKeysym); DVW_OPT(XkbSetDetectableAutoRepeat);
 #undef DVW_OPT
     if (!dvw_XSetLocaleModifiers || !dvw_XOpenIM || !dvw_XCreateIC || !dvw_XFilterEvent || !dvw_Xutf8LookupString) dvw_XOpenIM = 0;
     dvw_x11 = h;
@@ -9920,7 +9928,8 @@ static DV *dvw_open_parent(DV *tv, DV *wv, DV *hv, nat_t parent) {
     if(!dvw_surface(x)){dvw_XDestroyWindow(d,win);dvw_XCloseDisplay(d);return dvo_errs("unsupported window visual");}
     long imask = dvw_ime(x);
     /* KeyPress, ButtonPress, ButtonRelease, PointerMotion, Exposure, StructureNotify, FocusChange */
-    dvw_XSelectInput(d, win, (1L << 0) | (1L << 2) | (1L << 3) | (1L << 6) | (1L << 15) | (1L << 17) | (1L << 21) | imask);
+    x->event_mask = (1L << 0) | (1L << 2) | (1L << 3) | (1L << 6) | (1L << 15) | (1L << 17) | (1L << 21) | imask;
+    dvw_XSelectInput(d, win, x->event_mask);
     unsigned long del = dvw_XInternAtom(d, "WM_DELETE_WINDOW", 0);
     dvw_XSetWMProtocols(d, win, &del, 1);
     dvw_XMapWindow(d, win);
@@ -9950,6 +9959,40 @@ static DV *dvb_win_present(DV *iv, DV *imv) {
     free(data);
     return dv_result(dv_nat((nat_t)(w * h)), 1);
 }
+typedef struct {
+    int type;
+    unsigned long serial;
+    int send_event;
+    void *display;
+    unsigned long window, root, subwindow, time;
+    int x, y, x_root, y_root;
+    unsigned state, keycode;
+    int same_screen;
+} dvw_xkey;
+
+static nat_t dvw_xkey_code(dvw_win *window, const dvw_xkey *key) {
+    unsigned long symbol=0;
+    if (dvw_XkbKeycodeToKeysym) symbol=dvw_XkbKeycodeToKeysym(window->dpy,(unsigned char)key->keycode,0,0);
+    if (!symbol) {
+        dvw_xkey base=*key;
+        char buffer[8];
+        base.state=0;
+        dvw_XLookupString(&base,buffer,sizeof buffer,&symbol,0);
+    }
+    if (symbol>=0x20 && symbol<=0x7e) return symbol>='A' && symbol<='Z'?symbol+('a'-'A'):symbol;
+    if (symbol>=0xfe00 && symbol<=0xffff) return 0x10000+symbol;
+    return symbol?0x110000+symbol:0;
+}
+
+static int dvw_xkey_repeat(dvw_win *window, const dvw_xkey *key) {
+    if (window->detectable_repeat || !dvw_XPending(window->dpy)) return 0;
+    long queued[24];
+    dvw_xkey next;
+    dvw_XPeekEvent(window->dpy,queued);
+    memcpy(&next,queued,sizeof next);
+    return next.type==2 && next.window==key->window && next.time==key->time && next.keycode==key->keycode;
+}
+
 static DV *dvb_win_poll(DV *iv, DV *tv) {
     nat_t id = dv_nat_of(iv, "win_poll");
     nat_t ms = dv_nat_of(tv, "win_poll");
@@ -9966,8 +10009,21 @@ static DV *dvb_win_poll(DV *iv, DV *tv) {
         }
         memset(ev, 0, sizeof ev);
         dvw_XNextEvent(x->dpy, ev);
-        if (x->ic && dvw_XFilterEvent(ev, 0)) continue;
         int type = *(int *)ev;
+        if (x->key_events && (type==2 || type==3)) {
+            dvw_xkey key;
+            memcpy(&key,ev,sizeof key);
+            if (type==3 && dvw_xkey_repeat(x,&key)) continue;
+            nat_t code=dvw_xkey_code(x,&key);
+            if (code) dvw_push(x,type==2?10:11,code,0,0);
+            if (type==3) continue;
+        }
+        if (x->key_events && (type==9 || type==10)) {
+            if (x->ic && type==9 && dvw_XSetICFocus) dvw_XSetICFocus(x->ic);
+            if (x->ic && type==10 && dvw_XUnsetICFocus) dvw_XUnsetICFocus(x->ic);
+            return dvw_event(12,type==9,0,0);
+        }
+        if (x->ic && dvw_XFilterEvent(ev, 0)) continue;
         const char *e = (const char *)ev;
         if ((type == 4 || type == 5) && *(const unsigned *)(e + 84) >= 4 && *(const unsigned *)(e + 84) <= 7) {
             if (type == 5) continue;
@@ -9985,6 +10041,11 @@ static DV *dvb_win_poll(DV *iv, DV *tv) {
                 int m = 0, printable = 1;
                 for (int i = 0; i < n && m < 256;) { uint32_t c = dvw_utf8((const unsigned char *)tb, n, &i); cps[m++] = c; if (c < 32 || c == 127) printable = 0; }
                 if (printable && m > 0) {
+                    if (x->key_events && x->qn) {
+                        DV *key=dvw_pop(x);
+                        for (int i=0;i<m;i++) dvw_push(x,5,cps[i],0,0);
+                        return key;
+                    }
                     for (int i = 1; i < m; i++) dvw_push(x, 5, cps[i], 0, 0);
                     return dvw_event(5, cps[0], 0, 0);
                 }
@@ -9996,8 +10057,14 @@ static DV *dvb_win_poll(DV *iv, DV *tv) {
             unsigned long sym = 0;
             int n = dvw_XLookupString(ev, buf, sizeof buf, &sym, 0);
             unsigned char c0 = n > 0 ? (unsigned char)buf[0] : 0;
-            if (n == 1 && c0 >= 32 && c0 != 127) return dvw_event(5, c0, 0, 0);
-            if (sym >= 0x01000100 && sym <= 0x0110FFFF) return dvw_event(5, sym - 0x01000000, 0, 0);
+            nat_t text=0;
+            if (n == 1 && c0 >= 32 && c0 != 127) text=c0;
+            else if (sym >= 0x01000100 && sym <= 0x0110FFFF) text=sym-0x01000000;
+            if (x->key_events) {
+                if (text) dvw_push(x,5,text,0,0);
+                continue;
+            }
+            if (text) return dvw_event(5,text,0,0);
             return dvw_event(5, (sym >= 0xFE00 && sym <= 0xFFFF ? 0x10000 : 0x110000) + (nat_t)sym, 0, 0);
         }
         if (type == 12) return dvw_event(7, 0, 0, 0);
@@ -10032,6 +10099,41 @@ static nat_t dvw_vk(WPARAM vk) {
     default: return 0;
     }
 }
+static nat_t dvw_key_code(WPARAM vk, LPARAM lp) {
+    if (vk>='A' && vk<='Z') return vk+('a'-'A');
+    if (vk>='0' && vk<='9') return vk;
+    if (vk>=VK_F1 && vk<=VK_F24) return 0x1ffbe + vk - VK_F1;
+    if (vk>=VK_NUMPAD0 && vk<=VK_NUMPAD9) return 0x1ffb0 + vk - VK_NUMPAD0;
+    nat_t code=dvw_vk(vk);
+    if (code) return code;
+    switch (vk) {
+        case VK_SHIFT: return MapVirtualKeyW(((UINT)lp>>16)&0xff,MAPVK_VSC_TO_VK_EX)==VK_RSHIFT?0x1ffe2:0x1ffe1;
+        case VK_CONTROL: return ((uint32_t)lp&0x01000000)?0x1ffe4:0x1ffe3;
+        case VK_MENU: return ((uint32_t)lp&0x01000000)?0x1ffea:0x1ffe9;
+        case VK_LSHIFT: return 0x1ffe1;
+        case VK_RSHIFT: return 0x1ffe2;
+        case VK_LCONTROL: return 0x1ffe3;
+        case VK_RCONTROL: return 0x1ffe4;
+        case VK_LMENU: return 0x1ffe9;
+        case VK_RMENU: return 0x1ffea;
+        case VK_SPACE: return ' ';
+        case VK_OEM_MINUS: return '-';
+        case VK_OEM_PLUS: return '=';
+        case VK_OEM_COMMA: return ',';
+        case VK_OEM_PERIOD: return '.';
+        case VK_OEM_1: return ';';
+        case VK_OEM_2: return '/';
+        case VK_OEM_3: return '`';
+        case VK_OEM_4: return '[';
+        case VK_OEM_5: return '\\';
+        case VK_OEM_6: return ']';
+        case VK_OEM_7: return '\'';
+        case VK_PRIOR: return 0x1ff55;
+        case VK_NEXT: return 0x1ff56;
+        case VK_INSERT: return 0x1ff63;
+        default: return 0x200000+vk;
+    }
+}
 static ATOM dvw_class;static HINSTANCE dvw_instance;static wchar_t dvw_class_name[64];
 static LRESULT CALLBACK dvw_proc(HWND,UINT,WPARAM,LPARAM);
 #ifndef DVW_CALL_HOST
@@ -10063,7 +10165,19 @@ static LRESULT CALLBACK dvw_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             dvw_push(x, 8, pt.x < 0 ? 0 : (nat_t)pt.x, pt.y < 0 ? 0 : (nat_t)pt.y, dir);
             return dvw_handled(x,h,m,wp,lp,0);
         }
-        case WM_KEYDOWN: { nat_t k = dvw_vk(wp); if (k) dvw_push(x, 5, k, 0, 0); break; }
+        case WM_KEYDOWN: case WM_SYSKEYDOWN:
+            if (x->key_events) dvw_push(x,10,dvw_key_code(wp,lp),((uint32_t)lp>>30)&1,0);
+            else if (m==WM_KEYDOWN) { nat_t k=dvw_vk(wp); if (k) dvw_push(x,5,k,0,0); }
+            break;
+        case WM_KEYUP: case WM_SYSKEYUP:
+            if (x->key_events) dvw_push(x,11,dvw_key_code(wp,lp),0,0);
+            break;
+        case WM_SETFOCUS: case WM_KILLFOCUS:
+            if (x->key_events) {
+                if (m==WM_KILLFOCUS) x->hs=0;
+                dvw_push(x,12,m==WM_SETFOCUS,0,0);
+            }
+            break;
         case 0x02E0: dvw_push(x,9,LOWORD(wp),HIWORD(wp),0);return dvw_handled(x,h,m,wp,lp,0);
         case WM_SIZE: { int w = LOWORD(lp), hh = HIWORD(lp); if (w != x->w || hh != x->h) { x->w = w; x->h = hh; dvw_push(x, 6, (nat_t)w, (nat_t)hh, 0); } return dvw_handled(x,h,m,wp,lp,0); }
         case WM_ERASEBKGND: if (x->gpu) return dvw_handled(x,h,m,wp,lp,1); break;
@@ -10141,7 +10255,7 @@ static DV *dvb_win_poll(DV *iv, DV *tv) {
     DWORD start = GetTickCount();
     for (;;) {
         MSG msg;
-        while (PeekMessageW(&msg, 0, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+        while ((!x->key_events || !x->qn) && PeekMessageW(&msg, 0, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
         if (x->qn) return dvw_pop(x);
         DWORD spent = GetTickCount() - start;
         if (spent >= (DWORD)(ms > 0x7FFFFFFF ? 0x7FFFFFFF : ms)) return dvw_event(0, 0, 0, 0);

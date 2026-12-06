@@ -55,6 +55,7 @@ mod imp {
         XFlush: unsafe extern "C" fn(P) -> c_int,
         XPending: unsafe extern "C" fn(P) -> c_int,
         XNextEvent: unsafe extern "C" fn(P, P) -> c_int,
+        XPeekEvent: unsafe extern "C" fn(P, P) -> c_int,
         XCreateImage: unsafe extern "C" fn(P, P, c_uint, c_int, c_int, *mut c_char, c_uint, c_uint, c_int, c_int) -> P,
         XPutImage: unsafe extern "C" fn(P, c_ulong, P, P, c_int, c_int, c_int, c_int, c_uint, c_uint) -> c_int,
         XFree: unsafe extern "C" fn(P) -> c_int,
@@ -64,6 +65,9 @@ mod imp {
         XSetWMProtocols: unsafe extern "C" fn(P, c_ulong, *mut c_ulong, c_int) -> c_int,
         XConnectionNumber: unsafe extern "C" fn(P) -> c_int,
         XLookupString: unsafe extern "C" fn(P, *mut c_char, c_int, *mut c_ulong, P) -> c_int,
+        XkbKeycodeToKeysym: Option<unsafe extern "C" fn(P, u8, c_int, c_int) -> c_ulong>,
+        XkbSetDetectableAutoRepeat: Option<unsafe extern "C" fn(P, c_int, *mut c_int) -> c_int>,
+        XUnsetICFocus: Option<unsafe extern "C" fn(P)>,
         im: Option<Im>,
         XChangeProperty: Option<unsafe extern "C" fn(P, c_ulong, c_ulong, c_ulong, c_int, c_int, *const u8, c_int) -> c_int>,
     }
@@ -123,10 +127,13 @@ mod imp {
                 XOpenDisplay: sym!(XOpenDisplay), XDefaultScreen: sym!(XDefaultScreen), XRootWindow: sym!(XRootWindow),
                 XBlackPixel: sym!(XBlackPixel), XWhitePixel: sym!(XWhitePixel), XCreateSimpleWindow: sym!(XCreateSimpleWindow),
                 XStoreName: sym!(XStoreName), XSelectInput: sym!(XSelectInput), XMapWindow: sym!(XMapWindow), XFlush: sym!(XFlush),
-                XPending: sym!(XPending), XNextEvent: sym!(XNextEvent),
+                XPending: sym!(XPending), XNextEvent: sym!(XNextEvent), XPeekEvent: sym!(XPeekEvent),
                 XCreateImage: sym!(XCreateImage), XPutImage: sym!(XPutImage), XFree: sym!(XFree),
                 XDestroyWindow: sym!(XDestroyWindow), XCloseDisplay: sym!(XCloseDisplay), XInternAtom: sym!(XInternAtom),
                 XSetWMProtocols: sym!(XSetWMProtocols), XConnectionNumber: sym!(XConnectionNumber), XLookupString: sym!(XLookupString),
+                XkbKeycodeToKeysym: opt!(XkbKeycodeToKeysym),
+                XkbSetDetectableAutoRepeat: opt!(XkbSetDetectableAutoRepeat),
+                XUnsetICFocus: opt!(XUnsetICFocus),
             })
         })
         .as_ref()
@@ -142,7 +149,28 @@ mod imp {
         let mut a:Attributes=std::mem::zeroed();if attr(d,win,&mut a)==0||a.depth<24{return Err("unsupported window visual".into());}
         let gc=create(d,win,0,std::ptr::null_mut());if gc.is_null(){return Err("cannot create window graphics context".into());}Ok((gc,a.visual,a.depth))
     }
-    pub fn input(win:&mut Win,event:Event)->Result<(),String>{if !(1..=9).contains(&event[0]){return Err("invalid window event kind".into());}if win.queue.len()<64{win.queue.push_back(event);}Ok(())}
+    pub fn input(win:&mut Win,event:Event)->Result<(),String>{
+        let last=if win.key_events {12} else {9};
+        if !(1..=last).contains(&event[0]){return Err("invalid window event kind".into());}
+        if win.queue.len()<64{win.queue.push_back(event);}
+        Ok(())
+    }
+
+    pub fn key_events(win: &mut Win) -> Result<(), String> {
+        if win.key_events { return Ok(()); }
+        let x = load().ok_or("cannot load libX11")?;
+        win.key_events = true;
+        win.event_mask |= (1 << 0) | (1 << 1) | (1 << 21);
+        unsafe {
+            (x.XSelectInput)(win.dpy, win.win, win.event_mask);
+            if let Some(set_repeat) = x.XkbSetDetectableAutoRepeat {
+                let mut supported = 0;
+                win.detectable_repeat = set_repeat(win.dpy, 1, &mut supported) != 0 && supported != 0;
+            }
+            (x.XFlush)(win.dpy);
+        }
+        Ok(())
+    }
     pub fn native_handle(win:&mut Win)->Result<u128,String>{Ok(win.win as u128)}
     pub struct Win {
         dpy: P,
@@ -155,6 +183,9 @@ mod imp {
         ic: P,
         queue: std::collections::VecDeque<Event>,
         borrowed: bool,
+        event_mask: c_long,
+        key_events: bool,
+        detectable_repeat: bool,
         pub gl: Option<gl::GlWin>,
         pub w: u128,
         pub h: u128,
@@ -228,12 +259,14 @@ mod imp {
                 Some(m) => open_ime(m, d, win),
                 None => (std::ptr::null_mut(), std::ptr::null_mut(), 0),
             };
-            (x.XSelectInput)(d, win, (1 << 0) | (1 << 2) | (1 << 3) | (1 << 6) | (1 << 15) | (1 << 17) | (1 << 21) | imask);
+            let event_mask = (1 << 0) | (1 << 2) | (1 << 3) | (1 << 6) | (1 << 15) | (1 << 17) | (1 << 21) | imask;
+            (x.XSelectInput)(d, win, event_mask);
             let mut del = (x.XInternAtom)(d, c"WM_DELETE_WINDOW".as_ptr(), 0);
             (x.XSetWMProtocols)(d, win, &mut del, 1);
             (x.XMapWindow)(d, win);
             (x.XFlush)(d);
-            Ok(Win { dpy: d, win, wm_delete: del, gc, visual, depth, im, ic, queue: Default::default(), borrowed: false, gl: None, w, h })
+            Ok(Win { dpy: d, win, wm_delete: del, gc, visual, depth, im, ic, queue: Default::default(), borrowed: false,
+                event_mask, key_events: false, detectable_repeat: false, gl: None, w, h })
         }
     }
 
@@ -249,8 +282,10 @@ mod imp {
             let d=(x.XOpenDisplay)(std::ptr::null()); if d.is_null(){return Err("cannot open display".into());}
             let window=handle as c_ulong;
             let (gc,visual,depth)=match surface(x,d,window){Ok(v)=>v,Err(e)=>{(x.XCloseDisplay)(d);return Err(e);}};
-            (x.XSelectInput)(d,window,(1<<15)|(1<<17));(x.XFlush)(d);
-            Ok(Win{dpy:d,win:window,wm_delete:0,gc,visual,depth,im:std::ptr::null_mut(),ic:std::ptr::null_mut(),queue:Default::default(),borrowed:true,gl:None,w,h})
+            let event_mask=(1<<15)|(1<<17);
+            (x.XSelectInput)(d,window,event_mask);(x.XFlush)(d);
+            Ok(Win{dpy:d,win:window,wm_delete:0,gc,visual,depth,im:std::ptr::null_mut(),ic:std::ptr::null_mut(),queue:Default::default(),
+                borrowed:true,event_mask,key_events:false,detectable_repeat:false,gl:None,w,h})
         }
     }
 
@@ -290,6 +325,35 @@ mod imp {
         Ok((w * h) as u128)
     }
 
+    unsafe fn physical_key(x: &X11, win: &Win, event: &[i64; 24]) -> u128 {
+        let key = *(event.as_ptr().cast::<u8>().add(84).cast::<c_uint>());
+        let mut sym = x.XkbKeycodeToKeysym.map_or(0, |lookup| lookup(win.dpy, key as u8, 0, 0));
+        if sym == 0 {
+            let mut plain = *event;
+            *plain.as_mut_ptr().cast::<u8>().add(80).cast::<c_uint>() = 0;
+            let mut buffer = [0; 8];
+            (x.XLookupString)(plain.as_mut_ptr().cast(), buffer.as_mut_ptr(), 8, &mut sym, std::ptr::null_mut());
+        }
+        match sym {
+            0 => 0,
+            0x20..=0x7e => u128::from((sym as u8).to_ascii_lowercase()),
+            0xfe00..=0xffff => 0x10000 + u128::from(sym),
+            _ => 0x110000 + u128::from(sym),
+        }
+    }
+
+    unsafe fn repeated_release(x: &X11, win: &Win, event: &[i64; 24]) -> bool {
+        if win.detectable_repeat || (x.XPending)(win.dpy) == 0 { return false; }
+        let mut next = [0i64; 24];
+        (x.XPeekEvent)(win.dpy, next.as_mut_ptr().cast());
+        let a = event.as_ptr().cast::<u8>();
+        let b = next.as_ptr().cast::<u8>();
+        *b.cast::<c_int>() == 2 &&
+            *a.add(32).cast::<c_ulong>() == *b.add(32).cast::<c_ulong>() &&
+            *a.add(56).cast::<c_ulong>() == *b.add(56).cast::<c_ulong>() &&
+            *a.add(84).cast::<c_uint>() == *b.add(84).cast::<c_uint>()
+    }
+
     pub fn poll_event(win: &mut Win, ms: u128) -> Result<Event, String> {
         let x = load().ok_or("cannot load libX11")?;
         let mut ev: [i64; 24];
@@ -308,13 +372,27 @@ mod imp {
                 ev = [0; 24];
                 (x.XNextEvent)(win.dpy, ev.as_mut_ptr() as P);
                 let ime = x.im.as_ref().filter(|_| !win.ic.is_null());
+                let b = ev.as_ptr() as *const u8;
+                let int_at = |o: usize| *(b.add(o) as *const i32);
+                let kind = int_at(0);
+                if win.key_events && (kind == 2 || kind == 3) {
+                    if kind == 3 && repeated_release(x, win, &ev) { continue; }
+                    let code = physical_key(x, win, &ev);
+                    if code != 0 { win.queue.push_back([if kind == 2 {10} else {11}, code, 0, 0]); }
+                    if kind == 3 { continue; }
+                }
+                if win.key_events && (kind == 9 || kind == 10) {
+                    if let Some(m) = ime {
+                        if kind == 9 { (m.XSetICFocus)(win.ic); }
+                        else if let Some(unset) = x.XUnsetICFocus { unset(win.ic); }
+                    }
+                    return Ok([12, u128::from(kind == 9), 0, 0]);
+                }
                 if let Some(m) = ime {
                     if (m.XFilterEvent)(ev.as_mut_ptr() as P, 0) != 0 {
                         continue;
                     }
                 }
-                let b = ev.as_ptr() as *const u8;
-                let int_at = |o: usize| *(b.add(o) as *const i32);
                 let nat_at = |o: usize| int_at(o).max(0) as u128;
                 let button = *(b.add(84) as *const u32);
                 if matches!(int_at(0), 4 | 5) && (4..=7).contains(&button) {
@@ -323,10 +401,8 @@ mod imp {
                     }
                     return Ok([8, nat_at(64), nat_at(68), u128::from(button - 3)]);
                 }
-                if int_at(0) == 9 {
-                    if let Some(m) = ime {
-                        (m.XSetICFocus)(win.ic);
-                    }
+                if kind == 9 {
+                    if let Some(m) = ime { (m.XSetICFocus)(win.ic); }
                 }
                 if let (2, Some(m)) = (int_at(0), ime) {
                     let mut tb = [0 as c_char; 256];
@@ -336,6 +412,11 @@ mod imp {
                         let bytes: Vec<u8> = tb[..n as usize].iter().map(|&c| c as u8).collect();
                         let cps: Vec<u128> = String::from_utf8_lossy(&bytes).chars().map(|c| u128::from(c as u32)).collect();
                         if !cps.is_empty() && cps.iter().all(|&c| c >= 32 && c != 127) {
+                            if win.key_events && !win.queue.is_empty() {
+                                let key = win.queue.pop_front().unwrap();
+                                win.queue.extend(cps.into_iter().take(64).map(|c| [5, c, 0, 0]));
+                                return Ok(key);
+                            }
                             for &c in &cps[1..] {
                                 if win.queue.len() < 64 {
                                     win.queue.push_back([5, c, 0, 0]);
@@ -353,12 +434,16 @@ mod imp {
                         let mut sym: c_ulong = 0;
                         let n = (x.XLookupString)(ev.as_mut_ptr() as P, buf.as_mut_ptr(), 32, &mut sym, std::ptr::null_mut());
                         let c0 = if n > 0 { buf[0] as u8 } else { 0 };
-                        if n == 1 && c0 >= 32 && c0 != 127 {
-                            return Ok([5, u128::from(c0), 0, 0]);
+                        let text = if n == 1 && c0 >= 32 && c0 != 127 {
+                            u128::from(c0)
+                        } else if (0x0100_0100..=0x0110_FFFF).contains(&sym) {
+                            u128::from(sym - 0x0100_0000)
+                        } else { 0 };
+                        if win.key_events {
+                            if text != 0 { win.queue.push_back([5,text,0,0]); }
+                            continue;
                         }
-                        if (0x0100_0100..=0x0110_FFFF).contains(&sym) {
-                            return Ok([5, (sym - 0x0100_0000) as u128, 0, 0]);
-                        }
+                        if text != 0 { return Ok([5,text,0,0]); }
                         // function keys (keysym 0xFE00..0xFFFF) at 0x1FE00.., other keys without text past Unicode
                         return Ok([5, if (0xFE00..=0xFFFF).contains(&sym) { 0x10000 } else { 0x11_0000 } + sym as u128, 0, 0]);
                     }
@@ -1007,6 +1092,7 @@ mod imp {
         Err("native windows in `dlm run` need Linux/X11; build the program with `dlm build`".into())
     }
     pub fn input(_win:&mut Win,_event:Event)->Result<(),String>{Err("window input requires a supported interpreter platform".into())}
+    pub fn key_events(_win:&mut Win)->Result<(),String>{Err("window input requires a supported interpreter platform".into())}
     pub fn native_handle(_win:&mut Win)->Result<u128,String>{Err("native window handles require a supported interpreter platform".into())}
     pub fn child(_parent:u128,_title:&str,_w:u128,_h:u128)->Result<Win,String>{Err("window embedding is unavailable on this interpreter platform".into())}
     pub fn attach(_handle:u128,_w:u128,_h:u128)->Result<Win,String>{Err("window embedding is unavailable on this interpreter platform".into())}
@@ -1050,6 +1136,7 @@ impl WindowTable {
     }
 
     pub fn input(&mut self,id:u128,event:Event)->Result<(),String>{imp::input(self.get(id)?,event)}
+    pub fn key_events(&mut self,id:u128)->Result<(),String>{imp::key_events(self.get(id)?)}
     pub fn native_handle(&mut self,id:u128)->Result<u128,String>{imp::native_handle(self.get(id)?)}
 
     pub fn is_gpu(&mut self, id: u128) -> Result<bool, String> {

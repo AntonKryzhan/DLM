@@ -20,7 +20,8 @@ static DV *dvb_win_attach(DV *pv,DV *wv,DV *hv) {
     void *d=dvw_XOpenDisplay(0);if(!d)return dvo_errs("cannot open display");
     dvw_win *x=&dvw_wins[slot];memset(x,0,sizeof *x);x->dpy=d;x->win=(unsigned long)handle;x->w=(int)w;x->h=(int)h;x->borrowed=1;
     if(!dvw_surface(x)){dvw_XCloseDisplay(d);return dvo_errs("unsupported host visual");}
-    dvw_XSelectInput(d,x->win,(1L<<15)|(1L<<17));
+    x->event_mask=(1L<<15)|(1L<<17);
+    dvw_XSelectInput(d,x->win,x->event_mask);
     x->used=1;dvw_XFlush(d);
 #endif
     return dv_result(dv_nat((nat_t)slot+1),1);

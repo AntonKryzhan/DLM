@@ -766,7 +766,7 @@ impl Parser {
             Expr::new(Op::Await(Box::new(self.expr(22)?)), l)
         } else if self.eat("move") {
             Expr::new(Op::Move(Box::new(self.expr(22)?)), l)
-        } else if matches!(self.peek(), "-" | "!" | "~" | "*") {
+        } else if !self.ts[self.i].string && matches!(self.peek(), "-" | "!" | "~" | "*") {
             let op = self.take().s;
             Expr::new(Op::Unary(op, Box::new(self.expr(22)?)), l)
         } else if self.eat("(") {
@@ -803,6 +803,9 @@ impl Parser {
                 self.need("]")?;
                 a = Expr::new(Op::Index(Box::new(a), Box::new(i)), l);
                 continue;
+            }
+            if self.ts[self.i].string {
+                break;
             }
             let mut generics = Vec::new();
             if matches!(&a.op, Op::Name(_)) && self.type_call() {

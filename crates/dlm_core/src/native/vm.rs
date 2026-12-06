@@ -686,7 +686,7 @@ impl<'a> Vm<'a> {
                 })))
             }
             "window_resize" | "window_focus" | "window_dpi" | "window_poll" | "window_gpu"
-            | "window_scene" | "window_pixels" | "window_input" | "window_handle" | "window_read" => {
+            | "window_scene" | "window_pixels" | "window_input" | "window_handle" | "window_read" | "window_key_events" => {
                 let Value::Ref(c) = &v[0] else { unreachable!() };
                 let Value::Window(w) = c.borrow().clone() else {
                     unreachable!()
@@ -703,6 +703,10 @@ impl<'a> Vm<'a> {
                     }
                     "window_focus" => {
                         self.windows.borrow_mut().focus(id)?;
+                        Ok(Value::Unit)
+                    }
+                    "window_key_events" => {
+                        self.windows.borrow_mut().key_events(id)?;
                         Ok(Value::Unit)
                     }
                     "window_input" => {
