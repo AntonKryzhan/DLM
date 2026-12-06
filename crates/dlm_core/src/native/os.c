@@ -1,11 +1,12 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #if defined(_WIN32)
 #include <io.h>
 #include <shellapi.h>
-#include <sys/stat.h>
 #include <wchar.h>
 #else
+#include <dirent.h>
 #include <unistd.h>
 #endif
 
@@ -140,17 +141,68 @@ int32_t dlm_os_read(void *reader, uint8_t *data, size_t capacity, size_t *writte
     return ferror(file)?EIO:0;
 }
 
+int32_t dlm_os_read_size(void *reader, uint64_t *size) {
+#if defined(_WIN32)
+    struct _stat64 info;
+    if (_fstat64(_fileno(*(FILE**)reader),&info)!=0) return dno_io_error();
+    if (!(info.st_mode&_S_IFREG)) return EINVAL;
+#else
+    struct stat info;
+    if (fstat(fileno(*(FILE**)reader),&info)!=0) return dno_io_error();
+    if (!S_ISREG(info.st_mode)) return EINVAL;
+#endif
+    if (info.st_size<0) return EINVAL;
+    *size=(uint64_t)info.st_size;
+    return 0;
+}
+
+int32_t dlm_os_read_seek(void *reader, uint64_t offset) {
+    if (offset>INT64_MAX) return EOVERFLOW;
+#if defined(_WIN32)
+    return _fseeki64(*(FILE**)reader,(int64_t)offset,SEEK_SET)==0?0:dno_io_error();
+#else
+    off_t position=(off_t)offset;
+    if (position<0 || (uint64_t)position!=offset) return EOVERFLOW;
+    return fseeko(*(FILE**)reader,position,SEEK_SET)==0?0:dno_io_error();
+#endif
+}
+
 void dlm_os_read_close(void *reader) {
     if (!reader) return;
     dno_finish_reader(reader);
     dn_deallocate(reader);
 }
 
-int32_t dlm_os_write_atomic(uint8_t *path_bytes, size_t path_len, uint8_t *data, size_t count) {
-    dno_path_unit *path=dno_path(path_bytes,path_len,0);
-    if (!path) return dno_io_error();
-    dno_path_unit *stage=dno_path(path_bytes,path_len,64);
-    if (!stage) { int32_t error=dno_io_error(); free(path); return error; }
+typedef struct {
+    FILE *stream;
+    dno_path_unit *path;
+    dno_path_unit *stage;
+    bool staged;
+    int32_t failure;
+} dno_writer;
+
+static void dno_finish_writer(void *raw) {
+    dno_writer *writer=raw;
+    if (writer->stream) fclose(writer->stream);
+    if (writer->staged) {
+#if defined(_WIN32)
+        DeleteFileW(writer->stage);
+#else
+        unlink(writer->stage);
+#endif
+    }
+    free(writer->stage);
+    free(writer->path);
+}
+
+void *dlm_os_writer_open(uint8_t *path_bytes, size_t path_len, int32_t *status) {
+    dno_writer *writer=dn_allocate(sizeof *writer);
+    ((dn_mem*)writer-1)->finalize=dno_finish_writer;
+    writer->path=dno_path(path_bytes,path_len,0);
+    if (!writer->path) goto failed;
+    writer->stage=dno_path(path_bytes,path_len,64);
+    if (!writer->stage) goto failed;
+    dno_path_unit *stage=writer->stage;
     int fd=-1;
 #if defined(_WIN32)
     static _Atomic uint64_t sequence;
@@ -168,39 +220,252 @@ int32_t dlm_os_write_atomic(uint8_t *path_bytes, size_t path_len, uint8_t *data,
     memcpy(stage+strlen(stage),".tmp.XXXXXX",12);
     fd=mkstemp(stage);
 #endif
-    if (fd<0) { int32_t error=dno_io_error(); free(stage); free(path); return error; }
+    if (fd<0) goto failed;
+    writer->staged=true;
 #if defined(_WIN32)
-    FILE *stream=_fdopen(fd,"wb");
+    writer->stream=_fdopen(fd,"wb");
 #else
-    FILE *stream=fdopen(fd,"wb");
+    writer->stream=fdopen(fd,"wb");
 #endif
-    int32_t result=0;
-    if (!stream) {
-        result=dno_io_error();
+    if (!writer->stream) {
+        int error=errno;
 #if defined(_WIN32)
         _close(fd);
 #else
         close(fd);
 #endif
-    } else {
-        if ((count && fwrite(data,1,count,stream)!=count) || fflush(stream)!=0) result=dno_io_error();
-#if defined(_WIN32)
-        if (!result && _commit(fd)!=0) result=dno_io_error();
-#else
-        if (!result && fsync(fd)!=0) result=dno_io_error();
-#endif
-        if (fclose(stream)!=0 && !result) result=dno_io_error();
+        errno=error;
+        goto failed;
     }
+    *status=0;
+    return writer;
+
+failed:
+    *status=dno_io_error();
+    dno_finish_writer(writer);
+    dn_deallocate(writer);
+    return NULL;
+}
+
+int32_t dlm_os_writer_write(void *raw, uint8_t *data, size_t count) {
+    dno_writer *writer=raw;
+    if (!writer->stream) return EINVAL;
+    if (!writer->failure && count && fwrite(data,1,count,writer->stream)!=count) writer->failure=dno_io_error();
+    return writer->failure;
+}
+
+int32_t dlm_os_writer_commit(void *raw) {
+    dno_writer *writer=raw;
+    FILE *stream=writer->stream;
+    if (!stream) return EINVAL;
+    int32_t result=writer->failure;
+    if (!result && fflush(stream)!=0) result=dno_io_error();
 #if defined(_WIN32)
-    if (!result && !MoveFileExW(stage,path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) result=EIO;
-    if (result) DeleteFileW(stage);
+    if (!result && _commit(_fileno(stream))!=0) result=dno_io_error();
 #else
-    if (!result && rename(stage,path)!=0) result=dno_io_error();
-    if (result) unlink(stage);
+    if (!result && fsync(fileno(stream))!=0) result=dno_io_error();
 #endif
-    free(stage);
+    if (fclose(stream)!=0 && !result) result=dno_io_error();
+    writer->stream=NULL;
+#if defined(_WIN32)
+    if (!result && !MoveFileExW(writer->stage,writer->path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) result=EIO;
+#else
+    if (!result && rename(writer->stage,writer->path)!=0) result=dno_io_error();
+#endif
+    if (!result) writer->staged=false;
+    return result;
+}
+
+void dlm_os_writer_close(void *writer) {
+    if (!writer) return;
+    dno_finish_writer(writer);
+    dn_deallocate(writer);
+}
+
+int32_t dlm_os_write_atomic(uint8_t *path_bytes, size_t path_len, uint8_t *data, size_t count) {
+    int32_t result;
+    void *writer=dlm_os_writer_open(path_bytes,path_len,&result);
+    if (!writer) return result;
+    result=dlm_os_writer_write(writer,data,count);
+    if (!result) result=dlm_os_writer_commit(writer);
+    dlm_os_writer_close(writer);
+    return result;
+}
+
+bool dlm_os_path_separator(uint8_t byte) {
+#if defined(_WIN32)
+    return byte=='/' || byte=='\\';
+#else
+    return byte=='/';
+#endif
+}
+
+static bool dno_path_separator(dno_path_unit unit) {
+#if defined(_WIN32)
+    return unit==L'/' || unit==L'\\';
+#else
+    return unit=='/';
+#endif
+}
+
+static int32_t dno_create_directory(dno_path_unit *path) {
+#if defined(_WIN32)
+    if (CreateDirectoryW(path,NULL)) return 0;
+    DWORD error=GetLastError(), kind=GetFileAttributesW(path);
+    if (kind!=INVALID_FILE_ATTRIBUTES) return kind&FILE_ATTRIBUTE_DIRECTORY?0:ENOTDIR;
+    if (error==ERROR_ACCESS_DENIED) return EACCES;
+    if (error==ERROR_INVALID_NAME) return EINVAL;
+    return EIO;
+#else
+    if (mkdir(path,0777)==0) return 0;
+    if (errno!=EEXIST) return dno_io_error();
+    struct stat info;
+    if (stat(path,&info)!=0) return dno_io_error();
+    return S_ISDIR(info.st_mode)?0:ENOTDIR;
+#endif
+}
+
+int32_t dlm_os_mkdirs(uint8_t *bytes, size_t count) {
+    dno_path_unit *path=dno_path(bytes,count,0);
+    if (!path) return dno_io_error();
+    dno_path_unit *part=path;
+#if defined(_WIN32)
+    if (part[0] && part[1]==L':') part+=2;
+    else if (dno_path_separator(part[0]) && dno_path_separator(part[1])) {
+        part+=2;
+        for (int i=0;i<2;i++) {
+            while (*part && !dno_path_separator(*part)) ++part;
+            while (dno_path_separator(*part)) ++part;
+        }
+    }
+#endif
+    while (dno_path_separator(*part)) ++part;
+    int32_t result=0;
+    while (*part) {
+        while (*part && !dno_path_separator(*part)) ++part;
+        dno_path_unit end=*part;
+        *part=0;
+        result=dno_create_directory(path);
+        *part=end;
+        if (result) break;
+        while (dno_path_separator(*part)) ++part;
+    }
     free(path);
     return result;
+}
+
+typedef struct {
+#if defined(_WIN32)
+    HANDLE search;
+    WIN32_FIND_DATAW entry;
+    bool pending;
+#else
+    DIR *search;
+#endif
+} dno_directory;
+
+static void dno_finish_directory(void *raw) {
+    dno_directory *directory=raw;
+#if defined(_WIN32)
+    if (directory->search!=INVALID_HANDLE_VALUE) FindClose(directory->search);
+#else
+    if (directory->search) closedir(directory->search);
+#endif
+}
+
+void *dlm_os_directory_open(uint8_t *bytes, size_t count, int32_t *status) {
+    dno_directory *directory=dn_allocate(sizeof *directory);
+    ((dn_mem*)directory-1)->finalize=dno_finish_directory;
+    dno_path_unit *path=dno_path(bytes,count,3);
+    *status=path?0:dno_io_error();
+#if defined(_WIN32)
+    directory->search=INVALID_HANDLE_VALUE;
+    if (path) {
+        DWORD kind=GetFileAttributesW(path);
+        if (kind==INVALID_FILE_ATTRIBUTES) *status=ENOENT;
+        else if (!(kind&FILE_ATTRIBUTE_DIRECTORY)) *status=ENOTDIR;
+        else {
+            size_t units=wcslen(path);
+            if (!dno_path_separator(path[units-1])) path[units++]=L'\\';
+            path[units++]=L'*';
+            path[units]=0;
+            directory->search=FindFirstFileW(path,&directory->entry);
+            directory->pending=directory->search!=INVALID_HANDLE_VALUE;
+            if (!directory->pending && GetLastError()!=ERROR_FILE_NOT_FOUND) *status=EIO;
+        }
+    }
+#else
+    if (path) {
+        directory->search=opendir(path);
+        if (!directory->search) *status=dno_io_error();
+    }
+#endif
+    free(path);
+    if (*status) { dn_deallocate(directory); return NULL; }
+    return directory;
+}
+
+int32_t dlm_os_directory_next(void *raw, uint8_t *name, size_t cap, size_t *count, uint32_t *kind, uint64_t *size, int64_t *mtime_ns) {
+    dno_directory *directory=raw;
+    *count=0;
+    *kind=0;
+    *size=0;
+    *mtime_ns=0;
+    for (;;) {
+#if defined(_WIN32)
+        if (directory->search==INVALID_HANDLE_VALUE) return 0;
+        if (!directory->pending && !FindNextFileW(directory->search,&directory->entry)) {
+            return GetLastError()==ERROR_NO_MORE_FILES?0:EIO;
+        }
+        directory->pending=false;
+        WIN32_FIND_DATAW *entry=&directory->entry;
+        const wchar_t *part=entry->cFileName;
+        if (!wcscmp(part,L".") || !wcscmp(part,L"..") || (entry->dwFileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DEVICE))) continue;
+        int units=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,part,(int)wcslen(part),NULL,0,NULL,NULL);
+        if (!units) return EINVAL;
+        if ((size_t)units>cap) return ERANGE;
+        if (!WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,part,(int)wcslen(part),(char*)name,units,NULL,NULL)) return EINVAL;
+        *count=(size_t)units;
+        *kind=entry->dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY?2:1;
+        *size=((uint64_t)entry->nFileSizeHigh<<32)|entry->nFileSizeLow;
+        uint64_t ticks=((uint64_t)entry->ftLastWriteTime.dwHighDateTime<<32)|entry->ftLastWriteTime.dwLowDateTime;
+        uint64_t epoch=UINT64_C(116444736000000000);
+        uint64_t delta=ticks>=epoch?ticks-epoch:epoch-ticks;
+        if (delta<=INT64_MAX/100) *mtime_ns=(ticks>=epoch?1:-1)*(int64_t)(delta*100);
+#else
+        errno=0;
+        struct dirent *entry=readdir(directory->search);
+        if (!entry) return errno?dno_io_error():0;
+        const char *part=entry->d_name;
+        if (!strcmp(part,".") || !strcmp(part,"..")) continue;
+        struct stat info;
+        if (fstatat(dirfd(directory->search),part,&info,AT_SYMLINK_NOFOLLOW)!=0) {
+            if (errno==ENOENT) continue;
+            return dno_io_error();
+        }
+        if (!S_ISDIR(info.st_mode) && !S_ISREG(info.st_mode)) continue;
+        size_t units=strlen(part);
+        if (units>cap) return ERANGE;
+        memcpy(name,part,units);
+        *count=units;
+        *kind=S_ISDIR(info.st_mode)?2:1;
+        if (info.st_size>=0) *size=(uint64_t)info.st_size;
+#if defined(__APPLE__)
+        struct timespec time=info.st_mtimespec;
+#else
+        struct timespec time=info.st_mtim;
+#endif
+        if (time.tv_sec>=INT64_MIN/INT64_C(1000000000) && time.tv_sec<INT64_MAX/INT64_C(1000000000))
+            *mtime_ns=(int64_t)time.tv_sec*INT64_C(1000000000)+time.tv_nsec;
+#endif
+        return 0;
+    }
+}
+
+void dlm_os_directory_close(void *directory) {
+    if (!directory) return;
+    dno_finish_directory(directory);
+    dn_deallocate(directory);
 }
 
 size_t dlm_os_decimal_f64(double value, uint8_t *output, size_t capacity) {

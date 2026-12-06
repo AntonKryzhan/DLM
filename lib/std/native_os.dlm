@@ -8,11 +8,28 @@ native {
     extern "C" fn dlm_os_write_console(bytes: Ptr<U8>, count: USize, standard_error: Bool) -> I32 from "dlm.os.v1" guarantees(NoUnwind);
     extern "C" fn dlm_os_read_open(path: Ptr<U8>, count: USize, status: Ptr<I32>) -> OpaqueHandle from "dlm.os.v1" guarantees(NoUnwind);
     extern "C" fn dlm_os_read(reader: OpaqueHandle, bytes: Ptr<U8>, capacity: USize, count: Ptr<USize>) -> I32 from "dlm.os.v1" guarantees(NoUnwind);
+    extern "C" fn dlm_os_read_size(reader: OpaqueHandle, size: Ptr<U64>) -> I32 from "dlm.os.v1" guarantees(NoUnwind);
+    extern "C" fn dlm_os_read_seek(reader: OpaqueHandle, offset: U64) -> I32 from "dlm.os.v1" guarantees(NoUnwind);
     extern "C" fn dlm_os_read_close(reader: OpaqueHandle) -> Unit from "dlm.os.v1" guarantees(NoUnwind);
     extern "C" fn dlm_os_write_atomic(path: Ptr<U8>, path_len: USize, bytes: Ptr<U8>, count: USize) -> I32 from "dlm.os.v1" guarantees(NoUnwind);
+    extern "C" fn dlm_os_writer_open(path: Ptr<U8>, count: USize, status: Ptr<I32>) -> OpaqueHandle from "dlm.os.v1" guarantees(NoUnwind);
+    extern "C" fn dlm_os_writer_write(writer: OpaqueHandle, data_: Ptr<U8>, count: USize) -> I32 from "dlm.os.v1" guarantees(NoUnwind);
+    extern "C" fn dlm_os_writer_commit(writer: OpaqueHandle) -> I32 from "dlm.os.v1" guarantees(NoUnwind);
+    extern "C" fn dlm_os_writer_close(writer: OpaqueHandle) -> Unit from "dlm.os.v1" guarantees(NoUnwind);
+    extern "C" fn dlm_os_path_separator(byte: U8) -> Bool from "dlm.os.v1" guarantees(NoUnwind);
+    extern "C" fn dlm_os_mkdirs(path: Ptr<U8>, count: USize) -> I32 from "dlm.os.v1" guarantees(NoUnwind);
+    extern "C" fn dlm_os_directory_open(path: Ptr<U8>, count: USize, status: Ptr<I32>) -> OpaqueHandle from "dlm.os.v1" guarantees(NoUnwind);
+    extern "C" fn dlm_os_directory_next(directory: OpaqueHandle, name: Ptr<U8>, capacity: USize, count: Ptr<USize>, kind: Ptr<U32>, size: Ptr<U64>, mtime_ns: Ptr<I64>) -> I32 from "dlm.os.v1" guarantees(NoUnwind);
+    extern "C" fn dlm_os_directory_close(directory: OpaqueHandle) -> Unit from "dlm.os.v1" guarantees(NoUnwind);
     extern "C" fn dlm_os_decimal_f64(value: F64, output: Ptr<U8>, capacity: USize) -> USize from "dlm.os.v1" guarantees(NoUnwind);
 
     record OsRead repr(C) { bytes: Buffer<U8>; status: I32; }
+    record OsReader repr(C) { inner: Resource<OpaqueHandle,os_reader_close>; status: I32; }
+    record OsReadStep repr(C) { count: USize; status: I32; }
+    record OsFileSize repr(C) { bytes: U64; status: I32; }
+    record OsWriter repr(C) { inner: Resource<OpaqueHandle,os_writer_close>; status: I32; }
+    record OsDirectory repr(C) { inner: Resource<OpaqueHandle,os_directory_close>; status: I32; }
+    record OsDirectoryEntry repr(C) { count: USize; kind: U32; bytes: U64; modified_ns: I64; status: I32; }
 
     fn os_arg_count() -> USize { unsafe { return dlm_os_argc(); } }
 
@@ -32,6 +49,84 @@ native {
     }
 
     unsafe fn os_reader_close(reader: &mut OpaqueHandle) -> Unit guarantees(NoUnwind) { dlm_os_read_close(*reader); }
+    unsafe fn os_writer_close(writer: &mut OpaqueHandle) -> Unit guarantees(NoUnwind) { dlm_os_writer_close(*writer); }
+    unsafe fn os_directory_close(directory: &mut OpaqueHandle) -> Unit guarantees(NoUnwind) { dlm_os_directory_close(*directory); }
+
+    fn os_open_reader(path: Slice<U8>) -> OsReader {
+        let mut status: I32 = 0;
+        unsafe {
+            let handle_: OpaqueHandle = dlm_os_read_open(data(path),len(path),as_raw(borrowed_ptr(&mut status)));
+            return OsReader(resource(handle_),status);
+        }
+    }
+
+    fn os_read_chunk(reader: &mut OsReader, bytes: &mut Buffer<U8>) -> OsReadStep {
+        let mut count: USize = 0;
+        if reader.status != 0 { return OsReadStep(0,reader.status); }
+        unsafe {
+            let status: I32 = dlm_os_read(*resource_get(&reader.inner),data(bytes),len(bytes),as_raw(borrowed_ptr(&mut count)));
+            return OsReadStep(count,status);
+        }
+    }
+
+    fn os_read_size(reader: &OsReader) -> OsFileSize {
+        let mut size: U64 = 0;
+        if reader.status != 0 { return OsFileSize(0,reader.status); }
+        unsafe {
+            let status: I32 = dlm_os_read_size(*resource_get(&reader.inner),as_raw(borrowed_ptr(&mut size)));
+            return OsFileSize(size,status);
+        }
+    }
+
+    fn os_read_seek(reader: &mut OsReader, offset: U64) -> I32 {
+        if reader.status != 0 { return reader.status; }
+        unsafe { return dlm_os_read_seek(*resource_get(&reader.inner),offset); }
+    }
+
+    fn os_open_writer(path: Slice<U8>) -> OsWriter {
+        let mut status: I32 = 0;
+        unsafe {
+            let handle_: OpaqueHandle = dlm_os_writer_open(data(path),len(path),as_raw(borrowed_ptr(&mut status)));
+            return OsWriter(resource(handle_),status);
+        }
+    }
+
+    fn os_write_chunk(writer: &mut OsWriter, bytes: Slice<U8>) -> I32 {
+        if writer.status != 0 { return writer.status; }
+        unsafe { return dlm_os_writer_write(*resource_get(&writer.inner),data(bytes),len(bytes)); }
+    }
+
+    fn os_commit_writer(writer: &mut OsWriter) -> I32 {
+        if writer.status != 0 { return writer.status; }
+        unsafe { return dlm_os_writer_commit(*resource_get(&writer.inner)); }
+    }
+
+    fn os_path_separator(byte: U8) -> Bool {
+        unsafe { return dlm_os_path_separator(byte); }
+    }
+
+    fn os_make_directories(path: Slice<U8>) -> I32 {
+        unsafe { return dlm_os_mkdirs(data(path),len(path)); }
+    }
+
+    fn os_open_directory(path: Slice<U8>) -> OsDirectory {
+        let mut status: I32 = 0;
+        unsafe {
+            let handle_: OpaqueHandle = dlm_os_directory_open(data(path),len(path),as_raw(borrowed_ptr(&mut status)));
+            return OsDirectory(resource(handle_),status);
+        }
+    }
+
+    fn os_directory_next(directory: &mut OsDirectory, name: &mut Buffer<U8>) -> OsDirectoryEntry {
+        let mut result: OsDirectoryEntry = zero<OsDirectoryEntry>();
+        if directory.status != 0 { result.status = directory.status; return result; }
+        unsafe {
+            result.status = dlm_os_directory_next(*resource_get(&directory.inner),data(name),len(name),
+                as_raw(borrowed_ptr(&mut result.count)),as_raw(borrowed_ptr(&mut result.kind)),
+                as_raw(borrowed_ptr(&mut result.bytes)),as_raw(borrowed_ptr(&mut result.modified_ns)));
+        }
+        return result;
+    }
 
     fn os_file_read(path: Slice<U8>, limit: USize) -> OsRead {
         let mut result: OsRead = zero<OsRead>();
