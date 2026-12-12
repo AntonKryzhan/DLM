@@ -1,6 +1,6 @@
 use super::*;
 use std::fmt::Write;
-pub const RUNTIME: &str = concat!(include_str!("runtime.c"), "\n", include_str!("advanced_dsp.c"), "\n", include_str!("dsp_filters.c"));
+pub const RUNTIME: &str = concat!(include_str!("runtime.c"), "\n", include_str!("advanced_dsp.c"), "\n", include_str!("dsp_filters.c"), "\n", include_str!("realtime_dsp.c"));
 pub fn c_type(t: &Ty) -> String {
     match t {
         Ty::Scalar(s) => s.c().into(),
@@ -176,12 +176,7 @@ fn scalar_arithmetic() -> String {
         };
         writeln!(o,"static {c} dn_{n}_bits(uint64_t x){{ {c} r; {} b=({})x;memcpy(&r,&b,sizeof r);return r;}}",match bits{8=>"uint8_t",16=>"uint16_t",32=>"uint32_t",_=>"uint64_t"},match bits{8=>"uint8_t",16=>"uint16_t",32=>"uint32_t",_=>"uint64_t"}).unwrap();
         for (op, ch) in [("add", "+"), ("sub", "-"), ("mul", "*")] {
-            let overflow = if !signed && op == "sub" {
-                "a<b".to_string()
-            } else {
-                format!("v<{min} || v>{max}")
-            };
-            writeln!(o,"static {c} dn_{n}_{op}({c} a,{c} b){{{wide} v=({wide})a{ch}({wide})b;if({overflow})dn_fail(\"integer overflow\");return ({c})v;}}").unwrap();
+            writeln!(o,"static {c} dn_{n}_{op}({c} a,{c} b){{{c} v;if(__builtin_{op}_overflow(a,b,&v))dn_fail(\"integer overflow\");return v;}}").unwrap();
             writeln!(o,"static {c} dn_{n}_wrap_{op}({c} a,{c} b){{uint64_t x=(uint64_t)a{ch}(uint64_t)b;return dn_{n}_bits(x);}}").unwrap();
             let sat = if !signed && op == "sub" {
                 "if(a<b)return 0;".to_string()
@@ -1237,7 +1232,7 @@ impl Emitter<'_> {
             "atomic"=>{if let Ty::Atomic(t)=ret{if **t==Ty::Scalar(Scalar::F32){format!("dn_f32_bits({})",a(0))}else{a(0)}}else{unreachable!()}},
             "atomic_load"|"atomic_store"|"atomic_exchange"|"atomic_compare_exchange"|"atomic_is_lock_free"=>{let Ty::Ref(t,_)=args[0].ty() else{unreachable!()};let Ty::Atomic(t)=&**t else{unreachable!()};let fl=**t==Ty::Scalar(Scalar::F32);let val=|i:usize|if fl{format!("dn_f32_bits({})",a(i))}else{a(i)};let raw=match n{"atomic_load"=>format!("atomic_load_explicit({},{})",a(0),a(1)),"atomic_store"=>format!("(atomic_store_explicit({},{},{}),0)",a(0),val(1),a(2)),"atomic_exchange"=>format!("atomic_exchange_explicit({},{},{})",a(0),val(1),a(2)),"atomic_compare_exchange"=>format!("({{ {} dn_expected={};atomic_compare_exchange_strong_explicit({},&dn_expected,{},{},{}); }})",if fl{"uint32_t".into()}else{c_type(t)},val(1),a(0),val(2),a(3),a(4)),_=>format!("atomic_is_lock_free({})",a(0))};if fl&&(n=="atomic_load"||n=="atomic_exchange"){format!("dn_f32_from_bits({raw})")}else{raw}},
             "dsp_sum_f64"|"dsp_sum_f32"=>{let(data,len)=storage(0);format!("dn_{n}((const {c}*){data},{len},{},{})",a(1),a(2))},
-            "dsp_dot_f64"|"dsp_fir_symmetric_f64"|"dsp_dot_f32"|"dsp_fir_symmetric_f32"=>{let(ad,al)=storage(0);let(bd,bl)=storage(2);format!("dn_{n}((const {c}*){ad},{al},{},(const {c}*){bd},{bl},{},{})",a(1),a(3),a(4))},
+            "dsp_dot_f64"|"dsp_fir_symmetric_f64"|"dsp_dot_f32"|"dsp_fir_symmetric_f32"|"dsp_fir_phase_f64"=>{let(ad,al)=storage(0);let(bd,bl)=storage(2);format!("dn_{n}((const {c}*){ad},{al},{},(const {c}*){bd},{bl},{},{})",a(1),a(3),a(4))},
             "dsp_polyphase_block_f32"|"dsp_polyphase_block_f64"=>{
                 let (id,il)=storage(0);let(cd,cl)=storage(1);let(od,ol)=storage(2);
                 let t=if n.ends_with("f32"){"float"}else{"double"};

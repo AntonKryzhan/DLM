@@ -127,10 +127,11 @@ pub fn build(m: &Mir, out: &Path, options: &Options, c_only: bool) -> Result<Pat
     }
     let cpath = PathBuf::from(format!("{}.c", dest.display()));
     let hpath = PathBuf::from(format!("{}.h", dest.display()));
-    std::fs::write(
-        &cpath,
-        emit::emit(m, options.artifact == Artifact::Executable),
-    )
+    let mut generated = emit::emit(m, options.artifact == Artifact::Executable);
+    if c_only && profile != 0 {
+        generated.insert_str(0, &format!("#ifndef DN_CPU_PROFILE\n#define DN_CPU_PROFILE {profile}\n#endif\n"));
+    }
+    std::fs::write(&cpath, generated)
     .map_err(|e| error(1, e.to_string()))?;
     std::fs::write(&hpath, emit::header(m)).map_err(|e| error(1, e.to_string()))?;
     if c_only {

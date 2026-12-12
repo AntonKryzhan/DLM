@@ -36,12 +36,12 @@ native {
     fn halfband_even_taps_f64(pairs: USize) -> Buffer<F64> {
         assert(pairs >= 2);
         let count: USize = 2*pairs;
-        let end: F64 = F64(4*pairs-2);
+        let end: F64 = F64(pairs*4-2);
         let center: F64 = F64(count-1);
         let mut weights: Buffer<F64> = buffer<F64>(count);
         let mut total: F64 = 0.0;
         for i in 0..count {
-            let k: F64 = F64(2*i);
+            let k: F64 = F64(i*2);
             let x: F64 = k-center;
             let h: F64 = sin(1.5707963267948966192*x)/(3.1415926535897932385*x)*dsp_blackman_f64(k,end);
             weights[i] = h;
@@ -64,6 +64,10 @@ native {
         let mut out: Buffer<F32> = buffer<F32>(len(src));
         for i in 0..len(src) { out[i] = F32(src[i]); }
         return move out;
+    }
+
+    fn fir_phase_f64(taps: &Buffer<F64>, tap_offset: USize, history: &Buffer<F64>, history_offset: USize, length: USize) -> F64 guarantees(NoAlloc,NoBlocking,NoIO,BoundedWork,ThreadSafe) {
+        return dsp_fir_phase_f64(taps,tap_offset,history,history_offset,length);
     }
 
     record DspBiquadF64 repr(C) { b0: F64; b1: F64; b2: F64; a1: F64; a2: F64; }

@@ -142,10 +142,15 @@ static int dn_cpu_profile(void){
 #if DN_X86 && (defined(__GNUC__) || defined(__clang__))
     if(DN_CPU_PROFILE==1)return 1;
     if(DN_CPU_PROFILE==2)return 2;
-    __builtin_cpu_init();
-    if(DN_CPU_PROFILE!=3 && __builtin_cpu_supports("avx512f"))return 4;
-    if(__builtin_cpu_supports("avx2"))return 3;
-    return 2;
+    static _Atomic int cached;
+    int p=atomic_load_explicit(&cached,memory_order_relaxed);
+    if(p)return p;
+    /* CPU feature tables are initialized by the compiler's startup code.
+       Cache the profile once; no CPUID or initialization in the hot path. */
+    p=DN_CPU_PROFILE!=3 && __builtin_cpu_supports("avx512f")?4:
+        __builtin_cpu_supports("avx2")?3:2;
+    atomic_store_explicit(&cached,p,memory_order_relaxed);
+    return p;
 #else
     return 1;
 #endif

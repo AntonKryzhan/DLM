@@ -1023,6 +1023,29 @@ impl<'a> Vm<'a> {
                     Ok(Value::Unit)
                 }
             }
+            "dsp_fir_phase_f64" => {
+                let (a, ast, al) = self.storage(v[0].clone())?;
+                let (b, bst, bl) = self.storage(v[2].clone())?;
+                let ao = usize::try_from(v[1].unsigned()?).map_err(|_| "range out of bounds")?;
+                let bo = usize::try_from(v[3].unsigned()?).map_err(|_| "range out of bounds")?;
+                let length = usize::try_from(v[4].unsigned()?).map_err(|_| "range out of bounds")?;
+                let half = length / 2;
+                if ao > al || half + length % 2 > al - ao || bo > bl || length > bl - bo {
+                    return Err("range out of bounds".into());
+                }
+                let (a,b) = (a.borrow(),b.borrow());
+                let mut lanes = [0.0f64;4];
+                for i in 0..half {
+                    self.step()?;
+                    lanes[i&3] += a[ast+ao+i].borrow().number()? *
+                        (b[bst+bo+length-1-i].borrow().number()? + b[bst+bo+i].borrow().number()?);
+                }
+                let sum = ((lanes[0]+lanes[1])+lanes[2])+lanes[3];
+                if length % 2 != 0 {
+                    let center = a[ast+ao+half].borrow().number()? * b[bst+bo+half].borrow().number()?;
+                    Ok(Value::F(if half == 0 {center} else {sum+center}))
+                } else { Ok(Value::F(sum)) }
+            }
             "dsp_fma" => {
                 let (a, b, c) = (v[0].number()?, v[1].number()?, v[2].number()?);
                 if *ret == Ty::Scalar(Scalar::F32) {

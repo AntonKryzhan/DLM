@@ -431,6 +431,8 @@ fn run_audit(path: &str, policy: CheckPolicy) {
 fn run_build(args: &[String]) {
     let mut policy = CheckPolicy::research();
     let mut native_options = dlm_core::native::build::Options::default();
+    let mut native_optimization = false;
+    let mut pgo = false;
     let mut path: Option<String> = None;
     let mut output: Option<String> = None;
     let mut emit_ir = false;
@@ -447,6 +449,31 @@ fn run_build(args: &[String]) {
             "--c-only" => c_only = true,
             "--check-overflow" => check_overflow = true,
             "--require-no-overflow" => { check_overflow = true; require_no_overflow = true; }
+            "--lto" => {
+                native_optimization = true;
+                native_options.flags.push("-flto".into());
+            }
+            "--pgo-generate" | "--pgo-use" => {
+                if pgo { eprintln!("error: choose exactly one PGO mode"); process::exit(2); }
+                native_optimization = true;
+                pgo = true;
+                let generate = args[i] == "--pgo-generate";
+                i += 1;
+                let directory = args.get(i).filter(|s| !s.is_empty()).unwrap_or_else(|| {
+                    eprintln!("error: PGO requires a profile directory"); process::exit(2)
+                });
+                if !generate && !std::path::Path::new(directory).is_dir() {
+                    eprintln!("error: PGO profile directory does not exist: {directory}"); process::exit(2);
+                }
+                if generate {
+                    native_options.flags.push(format!("-fprofile-generate={directory}"));
+                    native_options.flags.push("-fprofile-update=atomic".into());
+                } else {
+                    native_options.flags.push(format!("-fprofile-use={directory}"));
+                    native_options.flags.push("-Werror=missing-profile".into());
+                    native_options.flags.push("-Werror=coverage-mismatch".into());
+                }
+            }
             "--target" | "--cpu" | "--library" | "--library-dir" | "--link-object" | "--cflag" | "--plugin-profile" => {
                 let flag = &args[i];
                 i += 1;
@@ -504,6 +531,21 @@ fn run_build(args: &[String]) {
         }
     };
     if !ir.native.is_empty() {
+        if native_optimization && c_only {
+            eprintln!("error: --lto and PGO require native compilation, not --c-only"); process::exit(2);
+        }
+        if pgo {
+            if native_options.artifact == dlm_core::native::build::Artifact::Staticlib {
+                eprintln!("error: PGO requires a final linked executable or shared library"); process::exit(2);
+            }
+            let compiler = std::process::Command::new(&native_options.compiler).arg("--version").output();
+            if !compiler.as_ref().is_ok_and(|v| v.status.success() && {
+                let version = String::from_utf8_lossy(&v.stdout).to_lowercase();
+                !version.contains("clang") && (version.contains("gcc") || version.contains("free software foundation"))
+            }) {
+                eprintln!("error: --pgo-generate/--pgo-use require GCC"); process::exit(2);
+            }
+        }
         if require_no_overflow { eprintln!("error: --require-no-overflow applies to the ordinary Nat/Int interval pass; native integer operations already use checked, wrapping or saturating semantics"); process::exit(2); }
         if check_overflow { println!("native arithmetic: checked integer operations; explicit wrapping/saturating operations preserve their declared semantics"); }
         if emit_ir { print!("{}", ir.native.render()); }
@@ -521,6 +563,9 @@ fn run_build(args: &[String]) {
             Err(diagnostic) => { eprint!("{diagnostic}"); process::exit(1); }
         }
         return;
+    }
+    if native_optimization {
+        eprintln!("error: --lto and PGO currently apply only to native builds"); process::exit(2);
     }
     if native_options.artifact != dlm_core::native::build::Artifact::Executable {
         eprintln!("error: library artifacts require explicit native ABI declarations"); process::exit(1);
@@ -711,7 +756,7 @@ fn print_usage_and_exit(code: i32) -> ! {
     eprintln!("  dlm homology-check <proof.f2proof> [expected-complex.simp]");
     eprintln!("  dlm audit [--trusted-only|--allow-axioms|--allow-unsafe] <file.dlm>");
     eprintln!("  dlm contracts [--trusted-only|--allow-axioms|--allow-unsafe] [--lib DIR] <file.dlm>");
-    eprintln!("  native build: --target executable|staticlib|sharedlib|plugin --cpu auto|scalar|sse2 --library NAME --link-object PATH");
+    eprintln!("  native build: --target executable|staticlib|sharedlib|plugin --cpu auto|scalar|sse2|avx2|avx512 --lto --pgo-generate DIR|--pgo-use DIR --library NAME --link-object PATH");
     eprintln!("  dlm build [--trusted-only] [-o <out>] [--emit-ir] [--c-only] [--check-overflow] [--require-no-overflow] <file.dlm>");
     eprintln!("  dlm project [--trusted-only|--allow-axioms] [--audit] [<dir>|<dlm.project>]");
     eprintln!("  dlm network-protocol <schema.dlm|spec.dns> --module <name> --prefix <Name> -o <session.dlm> [--machine FILE.state] [--minor N] [--lib DIR] [--check|--force]");

@@ -2663,6 +2663,25 @@ impl Check<'_> {
                 self.effect.fail = true;
                 Ok(if poly { Ty::Scalar(Scalar::USize) } else { Ty::Unit })
             }
+            "dsp_fir_phase_f64" => {
+                arity(5)?;
+                for j in [0,2] {
+                    let before = env.pending.len();
+                    let t = self.expr(&mut args[j], None, env)?;
+                    if !matches!(&t,Ty::Ref(q,_) if matches!(&**q,Ty::Buffer(v)|Ty::Array(v,_)|Ty::Slice(v,_) if **v==Ty::Scalar(Scalar::F64))) {
+                        return Err(error(l, "FIR phase requires borrowed dense F64 storage"));
+                    }
+                    self.propagate_borrow(&args[j], env);
+                    for q in &mut env.pending[before..] {
+                        q.holder = "$call_argument".into();
+                        q.mutable = false;
+                    }
+                    self.expect(&mut args[j+1], &Ty::Scalar(Scalar::USize), env)?;
+                }
+                self.expect(&mut args[4], &Ty::Scalar(Scalar::USize), env)?;
+                self.effect.fail = true;
+                Ok(Ty::Scalar(Scalar::F64))
+            }
             "dsp_fma" => {
                 arity(3)?;
                 let t = self.expr(&mut args[0], want, env)?;
@@ -3200,6 +3219,7 @@ pub(super) fn contextual_builtin(n: &str) -> bool {
         | "sender_connected" | "sender_ready" | "receiver_connected" | "channel" | "channel_receiver" | "sender_clone" | "receiver_clone"
         | "dsp_sum_f64" | "dsp_dot_f64" | "dsp_fir_symmetric_f64" | "dsp_sum_f32" | "dsp_dot_f32" | "dsp_fir_symmetric_f32"
         | "dsp_polyphase_block_f32" | "dsp_polyphase_block_f64" | "dsp_biquad_bank_f32" | "dsp_biquad_bank_f64"
+        | "dsp_fir_phase_f64"
         | "dsp_fma" | "simd_fma" | "simd_sub" | "simd_lut_linear"
         | "send" | "send_timeout" | "try_send" | "receive" | "try_receive")
 }

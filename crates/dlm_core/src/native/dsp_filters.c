@@ -51,7 +51,7 @@ DN_POLYPHASE(f64,double,dn_dsp_reduce4,8,4)
 /* Transposed direct form II. Coefficients [b0,b1,b2,a1,a2] per section;
    state [z1 for all channels, z2 for all channels] per section. */
 #define DN_BIQUAD_SCALAR(S,T) \
-static void dn_biquad_##S##_scalar(T *data,T *state,const T *c,size_t frames,size_t channels,size_t first){ \
+static void dn_biquad_##S##_scalar(T *restrict data,T *restrict state,const T *restrict c,size_t frames,size_t channels,size_t first){ \
     for(size_t ch=first;ch<channels;ch++){T z1=state[ch],z2=state[channels+ch]; \
         for(size_t f=0;f<frames;f++){T *p=data+f*channels+ch;T x=*p,y=c[0]*x+z1; \
             z1=(c[1]*x-c[3]*y)+z2;z2=c[2]*x-c[4]*y;*p=y;} \
@@ -62,7 +62,7 @@ DN_BIQUAD_SCALAR(f64,double)
 #undef DN_BIQUAD_SCALAR
 #if DN_X86 && (defined(__GNUC__) || defined(__clang__))
 #define DN_BIQUAD_VECTOR(S,T,V,W,ATTR,SUFFIX,LOAD,STORE,SPLAT,MUL,ADD,SUB) \
-__attribute__((target(ATTR))) static size_t dn_biquad_##S##_##SUFFIX(T *data,T *state,const T *c,size_t frames,size_t channels,size_t first){ \
+__attribute__((target(ATTR))) static size_t dn_biquad_##S##_##SUFFIX(T *restrict data,T *restrict state,const T *restrict c,size_t frames,size_t channels,size_t first){ \
     V b0=SPLAT(c[0]),b1=SPLAT(c[1]),b2=SPLAT(c[2]),a1=SPLAT(c[3]),a2=SPLAT(c[4]);size_t ch=first; \
     for(;channels-ch>=W;ch+=W){V z1=LOAD(state+ch),z2=LOAD(state+channels+ch); \
         for(size_t f=0;f<frames;f++){T *p=data+f*channels+ch;V x=LOAD(p),y=ADD(MUL(b0,x),z1); \
@@ -97,7 +97,7 @@ static void dn_dsp_biquad_bank_##S(T *data,size_t dl,T *state,size_t sl,const T 
     dn_dsp_fp_leave(saved); \
 }
 #define DN_BIQUAD_SECTION(S,T) \
-static void dn_biquad_##S##_section(T *data,T *state,const T *c,size_t frames,size_t channels,int profile,size_t ch){ \
+static void dn_biquad_##S##_section(T *restrict data,T *restrict state,const T *restrict c,size_t frames,size_t channels,int profile,size_t ch){ \
     DN_BIQUAD_DISPATCH(S) dn_biquad_##S##_scalar(data,state,c,frames,channels,ch); \
 }
 DN_BIQUAD_SECTION(f32,float)

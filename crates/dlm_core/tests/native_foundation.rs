@@ -449,6 +449,30 @@ fn main()->Unit{let mut b:Buffer<F64>=buffer<F64>(2);b[0]=3.0;b[1]=4.0;assert(su
 }
 
 #[test]
+fn realtime_fir_phase_supports_even_odd_and_checked_offsets() {
+    let m = mir(r#"
+fn main()->Unit{
+    let a:Array<F64,4>=array<Array<F64,4>>(1.0,2.0,3.0,4.0);
+    let b:Array<F64,8>=array<Array<F64,8>>(1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0);
+    assert(dsp_fir_phase_f64(&a,0,&b,0,8)==90.0);
+    assert(dsp_fir_phase_f64(&a,0,&b,1,7)==80.0);
+    assert(dsp_fir_phase_f64(&a,1,&b,3,1)==8.0);
+    assert(dsp_fir_phase_f64(&a,4,&b,8,0)==0.0);
+    print("real-time FIR OK");
+}
+"#);
+    let mut vm = native::vm::Vm::new(&m);
+    vm.run().unwrap();
+    assert_eq!(run_c(&m),"real-time FIR OK\n");
+    let bad = mir("fn main()->Unit{let a:Array<F64,1>=zero<Array<F64,1>>();let y:F64=dsp_fir_phase_f64(&a,0,&a,0,2);}");
+    let mut vm = native::vm::Vm::new(&bad);
+    assert!(vm.run().is_err());
+    let bad = mir("fn main()->Unit{let a:USize=18446744073709551615;let b:USize=a+1;}");
+    let mut vm = native::vm::Vm::new(&bad);
+    assert!(vm.run().is_err());
+}
+
+#[test]
 fn standard_dsp_filters_preserve_streaming_state_and_precision() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../");
     let d = dir();
