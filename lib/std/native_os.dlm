@@ -16,7 +16,7 @@ native {
     extern "C" fn dlm_os_writer_write(writer: OpaqueHandle, data_: Ptr<U8>, count: USize) -> I32 from "dlm.os.v1" guarantees(NoUnwind);
     extern "C" fn dlm_os_writer_commit(writer: OpaqueHandle) -> I32 from "dlm.os.v1" guarantees(NoUnwind);
     extern "C" fn dlm_os_writer_close(writer: OpaqueHandle) -> Unit from "dlm.os.v1" guarantees(NoUnwind);
-    extern "C" fn dlm_os_path_separator(byte: U8) -> Bool from "dlm.os.v1" guarantees(NoUnwind);
+    extern "C" fn dlm_os_path_separator(byte: U8) -> Bool from "dlm.os.v1" guarantees(NoUnwind,ThreadSafe);
     extern "C" fn dlm_os_mkdirs(path: Ptr<U8>, count: USize) -> I32 from "dlm.os.v1" guarantees(NoUnwind);
     extern "C" fn dlm_os_directory_open(path: Ptr<U8>, count: USize, status: Ptr<I32>) -> OpaqueHandle from "dlm.os.v1" guarantees(NoUnwind);
     extern "C" fn dlm_os_directory_next(directory: OpaqueHandle, name: Ptr<U8>, capacity: USize, count: Ptr<USize>, kind: Ptr<U32>, size: Ptr<U64>, mtime_ns: Ptr<I64>) -> I32 from "dlm.os.v1" guarantees(NoUnwind);
@@ -125,7 +125,7 @@ native {
         unsafe { return dlm_os_writer_commit(*resource_get(&writer.inner)); }
     }
 
-    fn os_path_separator(byte: U8) -> Bool {
+    fn os_path_separator(byte: U8) -> Bool guarantees(ThreadSafe) {
         unsafe { return dlm_os_path_separator(byte); }
     }
 
@@ -152,7 +152,7 @@ native {
         return result;
     }
 
-    fn os_file_read(path: Slice<U8>, limit: USize) -> OsRead {
+    fn os_file_read(path: Slice<U8>, limit: USize) -> OsRead guarantees(ThreadSafe) {
         let mut result: OsRead = zero<OsRead>();
         unsafe {
             let reader: OpaqueHandle = dlm_os_read_open(data(path), len(path), as_raw(borrowed_ptr(&mut result.status)));
