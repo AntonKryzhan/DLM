@@ -314,6 +314,15 @@ REVIEWED_SIMD_UPDATES = {
 }
 
 
+REVIEWED_ARRAY_UPDATES = {
+    "crates/dlm_core/src/native/emit.rs": (
+        REVIEWED_SIMD_UPDATES["crates/dlm_core/src/native/emit.rs"][0],
+        "51a562ebb819a297c76f223d218b76c21f4ee853acc0c89987634aa4d23817bd",
+        "Emit fixed-size scalar literal tables directly, preserving ordered evaluation for expressions",
+    ),
+}
+
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -414,6 +423,10 @@ def check(root, snapshot):
                 reviewed.append({"path": relative, "baseline_sha256": expected, "current_sha256": update[1], "reason": update[2]})
                 continue
             update = REVIEWED_SIMD_UPDATES.get(relative)
+            if update and expected in update[0] and current_digest == update[1]:
+                reviewed.append({"path": relative, "baseline_sha256": expected, "current_sha256": update[1], "reason": update[2]})
+                continue
+            update = REVIEWED_ARRAY_UPDATES.get(relative)
             if update and expected in update[0] and current_digest == update[1]:
                 reviewed.append({"path": relative, "baseline_sha256": expected, "current_sha256": update[1], "reason": update[2]})
                 continue

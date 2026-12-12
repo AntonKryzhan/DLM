@@ -1061,6 +1061,24 @@ impl Emitter<'_> {
     fn call(&mut self, n: &str, types: &[Ty], args: &[Expr], ret: &Ty) -> String {
         let c = c_type(ret);
         let declared = self.mir.unit.shadows_intrinsic(n);
+        if !declared
+            && n == "array"
+            && args.len() >= 32
+            && matches!(ret, Ty::Array(item, _) if matches!(item.as_ref(), Ty::Scalar(_)))
+            && args.iter().all(|arg| matches!(arg.op, Op::Number(_) | Op::Bool(_)))
+        {
+            // A literal table has no sequencing or ownership effects. Keep the array value semantics.
+            let mut table = format!("({{ static const {c} dn_literal={{{{");
+            for row in args.chunks(8) {
+                table.push('\n');
+                for arg in row {
+                    table.push_str(&self.expr(arg));
+                    table.push(',');
+                }
+            }
+            table.push_str("\n}}; dn_literal; })");
+            return table;
+        }
         if !declared && matches!(n,"mutex_with"|"rw_read"|"rw_write") {
             let Op::Name(name)=&args[1].op else{unreachable!()};let(mut prefix,mut values)=self.seq(&args[..1]);let(more,rest)=self.seq(&args[2..]);prefix.push_str(&more);values.extend(rest);
             return format!("({{ {prefix}dn_shared_call_{name}({}); }})",values.join(","));
