@@ -449,6 +449,68 @@ fn main()->Unit{let mut b:Buffer<F64>=buffer<F64>(2);b[0]=3.0;b[1]=4.0;assert(su
 }
 
 #[test]
+fn standard_dsp_filters_preserve_streaming_state_and_precision() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../");
+    let d = dir();
+    let source = d.join("filters.dlm");
+    std::fs::write(&source, r#"
+module test.filters
+import std.dsp
+native {
+    fn main()->Unit{
+        let mut input:Buffer<F64>=buffer<F64>(6);
+        for i in 0..6 {input[i]=F64(i+1);}
+        let mut w:Buffer<F64>=buffer<F64>(4);
+        w[0]=1.0;w[2]=0.5;w[3]=0.5;
+        let mut out:Buffer<F64>=buffer<F64>(8);
+        out[0]=99.0;out[7]=99.0;
+        let pos:USize=polyphase_f64(&input,&w,&mut out,1,2,2,0,1,2,false);
+        assert(pos==2);
+        assert(polyphase_f64(&input,&w,&mut out,3,2,2,pos,1,4,false)==6);
+        assert(out[0]==99.0 && out[7]==99.0);
+        assert(out[1]==1.0 && out[2]==1.5 && out[6]==3.5);
+        let mut audio:Buffer<F64>=buffer<F64>(6);audio[0]=1.0;audio[1]=2.0;
+        let mut state:Buffer<F64>=buffer<F64>(4);
+        let mut c:Buffer<F64>=buffer<F64>(5);
+        biquad_write_f64(&mut c,0,DspBiquadF64(1.0,0.0,0.0,-0.5,0.0));
+        biquad_cascade_f64(&mut audio,&mut state,&c,3,2,1,false);
+        assert(audio[2]==0.5 && audio[3]==1.0 && audio[4]==0.25 && audio[5]==0.5);
+        assert(state[0]==0.125 && state[1]==0.25);
+        biquad_reset_f64(&mut state);
+        biquad_write_f64(&mut c,0,DspBiquadF64(1.0,0.0,0.0,0.0,0.0));
+        audio[0]=from_bits<F64>(U64(1));
+        biquad_cascade_f64(&mut audio,&mut state,&c,1,1,1,false);
+        assert(bits(audio[0])==U64(1));
+        biquad_cascade_f64(&mut audio,&mut state,&c,1,1,1,true);
+        assert(bits(audio[0])==U64(0));
+        let h:Buffer<F64>=halfband_even_taps_f64(4);
+        let mut ones:Buffer<F64>=buffer<F64>(12);
+        for i in 0..12 {ones[i]=2.0;}
+        assert(abs(halfband_decimate_f64(&ones,&h,0,2.0)-2.0)<0.000000000001);
+        let pair:DspHalfbandF64=halfband_interpolate_f64(&ones,&h,0,2.0);
+        assert(abs(pair.even-2.0)<0.000000000001 && pair.odd==2.0);
+        let bank:Buffer<F64>=polyphase_design_f64(2,9,0.2);
+        assert(polyphase_f64(&ones,&bank,&mut out,0,2,9,0,1,2,false)==2);
+        assert(abs(out[0]-2.0)<0.000000000001 && abs(out[1]-2.0)<0.000000000001);
+        let mut x:Array<F32,6>=zero<Array<F32,6>>();x[0]=1.0;x[1]=2.0;
+        let mut z:Array<F32,4>=zero<Array<F32,4>>();
+        let a:Array<F32,5>=array<Array<F32,5>>(1.0,0.0,0.0,-0.5,0.0);
+        dsp_biquad_bank_f32(&mut x,&mut z,&a,3,2,1,false);
+        assert(x[4]==0.25 && x[5]==0.5);
+        print("standard DSP OK");
+    }
+}
+"#).unwrap();
+    let p = dlm_core::program::load_program_with_paths(&source,&[root.join("lib")]).unwrap();
+    let m = lower_program(&p,CheckPolicy::research()).unwrap().native;
+    let mut vm = native::vm::Vm::new(&m);
+    vm.run().unwrap();
+    assert_eq!(run_c(&m),"standard DSP OK\n");
+    std::fs::remove_dir_all(d).unwrap();
+    reject("fn f(a:&mut Buffer<F64>,c:&Buffer<F64>)->Unit{dsp_biquad_bank_f64(a,a,c,1,1,1,false);}", "overlapping argument borrows");
+}
+
+#[test]
 fn advanced_dsp_simd_matches_reference_and_rejects_bad_types() {
     let m = mir(r#"
 fn main()->Unit{

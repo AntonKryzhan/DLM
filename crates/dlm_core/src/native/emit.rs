@@ -1,6 +1,6 @@
 use super::*;
 use std::fmt::Write;
-pub const RUNTIME: &str = concat!(include_str!("runtime.c"), "\n", include_str!("advanced_dsp.c"));
+pub const RUNTIME: &str = concat!(include_str!("runtime.c"), "\n", include_str!("advanced_dsp.c"), "\n", include_str!("dsp_filters.c"));
 pub fn c_type(t: &Ty) -> String {
     match t {
         Ty::Scalar(s) => s.c().into(),
@@ -1238,6 +1238,16 @@ impl Emitter<'_> {
             "atomic_load"|"atomic_store"|"atomic_exchange"|"atomic_compare_exchange"|"atomic_is_lock_free"=>{let Ty::Ref(t,_)=args[0].ty() else{unreachable!()};let Ty::Atomic(t)=&**t else{unreachable!()};let fl=**t==Ty::Scalar(Scalar::F32);let val=|i:usize|if fl{format!("dn_f32_bits({})",a(i))}else{a(i)};let raw=match n{"atomic_load"=>format!("atomic_load_explicit({},{})",a(0),a(1)),"atomic_store"=>format!("(atomic_store_explicit({},{},{}),0)",a(0),val(1),a(2)),"atomic_exchange"=>format!("atomic_exchange_explicit({},{},{})",a(0),val(1),a(2)),"atomic_compare_exchange"=>format!("({{ {} dn_expected={};atomic_compare_exchange_strong_explicit({},&dn_expected,{},{},{}); }})",if fl{"uint32_t".into()}else{c_type(t)},val(1),a(0),val(2),a(3),a(4)),_=>format!("atomic_is_lock_free({})",a(0))};if fl&&(n=="atomic_load"||n=="atomic_exchange"){format!("dn_f32_from_bits({raw})")}else{raw}},
             "dsp_sum_f64"|"dsp_sum_f32"=>{let(data,len)=storage(0);format!("dn_{n}((const {c}*){data},{len},{},{})",a(1),a(2))},
             "dsp_dot_f64"|"dsp_fir_symmetric_f64"|"dsp_dot_f32"|"dsp_fir_symmetric_f32"=>{let(ad,al)=storage(0);let(bd,bl)=storage(2);format!("dn_{n}((const {c}*){ad},{al},{},(const {c}*){bd},{bl},{},{})",a(1),a(3),a(4))},
+            "dsp_polyphase_block_f32"|"dsp_polyphase_block_f64"=>{
+                let (id,il)=storage(0);let(cd,cl)=storage(1);let(od,ol)=storage(2);
+                let t=if n.ends_with("f32"){"float"}else{"double"};
+                format!("dn_{n}((const {t}*){id},{il},(const {t}*){cd},{cl},({t}*){od},{ol},{})",v[3..].join(","))
+            },
+            "dsp_biquad_bank_f32"|"dsp_biquad_bank_f64"=>{
+                let(dd,dl)=storage(0);let(sd,sl)=storage(1);let(cd,cl)=storage(2);
+                let t=if n.ends_with("f32"){"float"}else{"double"};
+                format!("(dn_{n}(({t}*){dd},{dl},({t}*){sd},{sl},(const {t}*){cd},{cl},{}),0)",v[3..].join(","))
+            },
             "dsp_fma"=>format!("fma{}({},{},{})",if ret==&Ty::Scalar(Scalar::F32){"f"}else{""},a(0),a(1),a(2)),
             "simd_fma"=>{let Ty::Simd(s,lanes)=ret else{unreachable!()};format!("({{ {c} dn_v;dn_simd_fma_{}(dn_v.data,{}.data,{}.data,{}.data,{lanes});dn_v; }})",if *s==Scalar::F32{"f32"}else{"f64"},a(0),a(1),a(2))},
             "simd_lut_linear"=>{let Ty::Simd(s,lanes)=ret else{unreachable!()};let(data,len)=storage(0);format!("({{ {c} dn_v;dn_simd_lut_{}(dn_v.data,(const {}*){data},{len},{}.data,{lanes});dn_v; }})",if *s==Scalar::F32{"f32"}else{"f64"},s.c(),a(1))},

@@ -937,6 +937,92 @@ impl<'a> Vm<'a> {
                 }
                 Ok(Value::F(result))
             }
+            "dsp_polyphase_block_f32" | "dsp_polyphase_block_f64" | "dsp_biquad_bank_f32" | "dsp_biquad_bank_f64" => {
+                let single = n.ends_with("f32");
+                let poly = n.starts_with("dsp_polyphase");
+                let flush = v.last().unwrap().bool()?;
+                let minimum = if single { f32::MIN_POSITIVE as f64 } else { f64::MIN_POSITIVE };
+                let round = |x: f64| {
+                    let x = if single { (x as f32) as f64 } else { x };
+                    if flush && x.abs() < minimum { 0.0f64.copysign(x) } else { x }
+                };
+                let value = |x: f64| if single { Value::F32((x as f32).to_bits()) } else { Value::F(x) };
+                let number = |x: &Cell| -> Result<f64,String> { Ok(round(x.borrow().number()?)) };
+                let checked_mul = |a:usize,b:usize| a.checked_mul(b).ok_or("allocation size overflow");
+                let range = |off:usize,count:usize,len:usize| -> Result<(),String> {
+                    if off > len || count > len-off { Err("range out of bounds".into()) } else { Ok(()) }
+                };
+                let disjoint = |a:&Rc<RefCell<Vec<Cell>>>,ao:usize,an:usize,b:&Rc<RefCell<Vec<Cell>>>,bo:usize,bn:usize| -> Result<(),String> {
+                    if an!=0 && bn!=0 && Rc::ptr_eq(a,b) && (if ao<=bo { bo-ao<an } else { ao-bo<bn }) {
+                        Err("DSP buffers overlap".into())
+                    } else { Ok(()) }
+                };
+                let index = |i:usize| -> Result<usize,String> { usize::try_from(v[i].unsigned()?).map_err(|_| "range out of bounds".into()) };
+                let (a,ao,al)=self.storage(v[0].clone())?;
+                let (b,bo,bl)=self.storage(v[1].clone())?;
+                let (c,co,cl)=self.storage(v[2].clone())?;
+                if poly {
+                    let (off,phases,taps,pos,step,count)=(index(3)?,index(4)?,index(5)?,index(6)?,index(7)?,index(8)?);
+                    if phases==0 || taps==0 || step==0 { return Err("invalid DSP resampling geometry".into()); }
+                    range(0,checked_mul(phases,taps)?,bl)?;
+                    range(off,count,cl)?;
+                    let next=pos.checked_add(count.checked_mul(step).ok_or("DSP position overflow")?).ok_or("DSP position overflow")?;
+                    if count==0 { return Ok(Value::U(pos as u64)); }
+                    range((next-step)/phases,taps,al)?;
+                    disjoint(&c,co+off,count,&a,ao,al)?;
+                    disjoint(&c,co+off,count,&b,bo,bl)?;
+                    let (a,b,c)=(a.borrow(),b.borrow(),c.borrow());
+                    let mut p=pos;
+                    for i in 0..count {
+                        self.step()?;
+                        let first=ao+p/phases;
+                        let weights=bo+(p%phases)*taps;
+                        let mut lanes=[0.0f64;4];
+                        for j in 0..taps {
+                            self.step()?;
+                            let product=round(number(&b[weights+j])?*number(&a[first+j])?);
+                            lanes[j&3]=round(lanes[j&3]+product);
+                        }
+                        let sum=round(round(round(lanes[0]+lanes[1])+lanes[2])+lanes[3]);
+                        *c[co+off+i].borrow_mut()=value(sum);
+                        p+=step;
+                    }
+                    Ok(Value::U(next as u64))
+                } else {
+                    let (frames,channels,sections)=(index(3)?,index(4)?,index(5)?);
+                    if channels==0 { return Err("invalid DSP channel count".into()); }
+                    if frames==0 || sections==0 { return Ok(Value::Unit); }
+                    let samples=checked_mul(frames,channels)?;
+                    let stride=checked_mul(2,channels)?;
+                    let states=checked_mul(sections,stride)?;
+                    let coeffs=checked_mul(sections,5)?;
+                    range(0,samples,al)?;range(0,states,bl)?;range(0,coeffs,cl)?;
+                    disjoint(&a,ao,samples,&b,bo,states)?;
+                    disjoint(&a,ao,samples,&c,co,coeffs)?;
+                    disjoint(&b,bo,states,&c,co,coeffs)?;
+                    let (a,b,c)=(a.borrow(),b.borrow(),c.borrow());
+                    for s in 0..sections {
+                        let j=co+s*5;
+                        let (b0,b1,b2,a1,a2)=(number(&c[j])?,number(&c[j+1])?,number(&c[j+2])?,number(&c[j+3])?,number(&c[j+4])?);
+                        for ch in 0..channels {
+                            let p=bo+s*stride+ch;
+                            let (mut z1,mut z2)=(number(&b[p])?,number(&b[p+channels])?);
+                            for f in 0..frames {
+                                self.step()?;
+                                let k=ao+f*channels+ch;
+                                let x=number(&a[k])?;
+                                let y=round(round(b0*x)+z1);
+                                z1=round(round(round(b1*x)-round(a1*y))+z2);
+                                z2=round(round(b2*x)-round(a2*y));
+                                *a[k].borrow_mut()=value(y);
+                            }
+                            *b[p].borrow_mut()=value(z1);
+                            *b[p+channels].borrow_mut()=value(z2);
+                        }
+                    }
+                    Ok(Value::Unit)
+                }
+            }
             "dsp_fma" => {
                 let (a, b, c) = (v[0].number()?, v[1].number()?, v[2].number()?);
                 if *ret == Ty::Scalar(Scalar::F32) {

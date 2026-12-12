@@ -2630,6 +2630,39 @@ impl Check<'_> {
                 self.effect.fail = true;
                 Ok(Ty::Scalar(scalar))
             }
+            "dsp_polyphase_block_f32" | "dsp_polyphase_block_f64" | "dsp_biquad_bank_f32" | "dsp_biquad_bank_f64" => {
+                let poly = n.starts_with("dsp_polyphase");
+                let scalar = if n.ends_with("f32") { Scalar::F32 } else { Scalar::F64 };
+                let count = if poly { 10 } else { 7 };
+                arity(count)?;
+                for i in 0..3 {
+                    let mutable = if poly { i == 2 } else { i != 2 };
+                    let start = env.pending.len();
+                    let t = self.expr(&mut args[i], None, env)?;
+                    if !matches!(&t,Ty::Ref(q,m) if (!mutable || *m) && (
+                        matches!(&**q,Ty::Buffer(v)|Ty::Array(v,_) if **v==Ty::Scalar(scalar)) ||
+                        matches!(&**q,Ty::Slice(v,m) if (!mutable || *m) && **v==Ty::Scalar(scalar)))) {
+                        return Err(error(l, "DSP block requires matching dense floating storage and exclusive output/state"));
+                    }
+                    if mutable && place(&args[i]).is_some_and(|p| env.bounds.values().any(|b| overlaps(&p,b))) {
+                        return Err(error(l, "DSP call could invalidate a proved traversal bound"));
+                    }
+                    self.propagate_borrow(&args[i], env);
+                    for q in &mut env.pending[start..] {
+                        q.holder = "$call_argument".into();
+                        q.mutable = mutable;
+                    }
+                    if env.pending[start..].iter().any(|a| env.pending[..start].iter().any(|b| conflict(a,b))) {
+                        return Err(error(l, "overlapping argument borrows"));
+                    }
+                }
+                for a in &mut args[3..count-1] {
+                    self.expect(a, &Ty::Scalar(Scalar::USize), env)?;
+                }
+                self.expect(&mut args[count-1], &Ty::Bool, env)?;
+                self.effect.fail = true;
+                Ok(if poly { Ty::Scalar(Scalar::USize) } else { Ty::Unit })
+            }
             "dsp_fma" => {
                 arity(3)?;
                 let t = self.expr(&mut args[0], want, env)?;
@@ -3166,6 +3199,7 @@ pub(super) fn contextual_builtin(n: &str) -> bool {
         | "join" | "task_status" | "task_cancel" | "task_wait" | "task_cancelled" | "task_sleep"
         | "sender_connected" | "sender_ready" | "receiver_connected" | "channel" | "channel_receiver" | "sender_clone" | "receiver_clone"
         | "dsp_sum_f64" | "dsp_dot_f64" | "dsp_fir_symmetric_f64" | "dsp_sum_f32" | "dsp_dot_f32" | "dsp_fir_symmetric_f32"
+        | "dsp_polyphase_block_f32" | "dsp_polyphase_block_f64" | "dsp_biquad_bank_f32" | "dsp_biquad_bank_f64"
         | "dsp_fma" | "simd_fma" | "simd_sub" | "simd_lut_linear"
         | "send" | "send_timeout" | "try_send" | "receive" | "try_receive")
 }
