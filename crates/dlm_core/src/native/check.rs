@@ -2644,7 +2644,7 @@ impl Check<'_> {
                     t
                 })
             }
-            "fmod" | "ldexp" => {
+            "atan2" | "fmod" | "ldexp" => {
                 arity(2)?;
                 let t = self.expr(&mut args[0], want.filter(|t| t.scalar().is_some()), env)?;
                 if !t.scalar().is_some_and(Scalar::float) {
@@ -2989,7 +2989,7 @@ impl Check<'_> {
 }
 pub(super) fn contextual_builtin(n: &str) -> bool {
     matches!(n,
-        "abi_fingerprint" | "cast_exact" | "parallel_for" | "parallel_map" | "log2" | "fmod" | "ldexp"
+        "abi_fingerprint" | "cast_exact" | "parallel_for" | "parallel_map" | "log2" | "atan2" | "fmod" | "ldexp"
         | "mutex" | "rwlock" | "mutex_clone" | "rwlock_clone" | "mutex_with" | "rw_read" | "rw_write"
         | "lock_poisoned" | "lock_clear_poison" | "sleep" | "yield_now" | "select" | "block_on"
         | "spawn_child" | "spawn_blocking" | "send_async" | "receive_async" | "executor" | "spawn"

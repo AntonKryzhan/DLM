@@ -1007,7 +1007,7 @@ impl<'a> Vm<'a> {
             } else {
                 Value::F(f64::INFINITY)
             }),
-            "log2" | "fmod" | "ldexp" => {
+            "log2" | "atan2" | "fmod" | "ldexp" => {
                 // Use the operand precision, including a single rounding for subnormals.
                 let exponent = || match &v[1] {
                     Value::I(exponent) => *exponent as i32,
@@ -1018,6 +1018,7 @@ impl<'a> Vm<'a> {
                         let x = f32::from_bits(bits);
                         let result = match n {
                             "log2" => x.log2(),
+                            "atan2" => x.atan2(v[1].number()? as f32),
                             "fmod" => x % (v[1].number()? as f32),
                             // The platform libm scales and rounds even at the exponent limits.
                             _ => unsafe { ldexpf(x, exponent()) },
@@ -1026,6 +1027,7 @@ impl<'a> Vm<'a> {
                     }
                     Value::F(x) => Ok(Value::F(match n {
                         "log2" => x.log2(),
+                        "atan2" => x.atan2(v[1].number()?),
                         "fmod" => x % v[1].number()?,
                         _ => unsafe { ldexp(x, exponent()) },
                     })),

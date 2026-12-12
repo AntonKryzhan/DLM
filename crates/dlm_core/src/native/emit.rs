@@ -1229,7 +1229,7 @@ impl Emitter<'_> {
             "bits"=>format!("dn_{}_bits({})",if args[0].ty()==&Ty::Scalar(Scalar::F32){"f32"}else{"f64"},a(0)),"from_bits"=>format!("dn_{}_from_bits({})",if ret==&Ty::Scalar(Scalar::F32){"f32"}else{"f64"},a(0)),
             "nan"=>format!("(({c})NAN)"),"infinity"=>format!("(({c})INFINITY)"),
             "sqrt"|"sin"|"cos"|"exp"|"log"|"log2"|"abs"|"floor"|"ceil"|"trunc"=>format!("{}{}({})",if n=="abs"{"fabs"}else{n},if ret==&Ty::Scalar(Scalar::F32){"f"}else{""},a(0)),
-            "fmod"|"ldexp"=>format!("{n}{}({},{})",if ret==&Ty::Scalar(Scalar::F32){"f"}else{""},a(0),a(1)),
+            "atan2"|"fmod"|"ldexp"=>format!("{n}{}({},{})",if ret==&Ty::Scalar(Scalar::F32){"f"}else{""},a(0),a(1)),
             "is_nan"=>format!("isnan({})",a(0)),"is_finite"=>format!("isfinite({})",a(0)),"sign_bit"=>format!("(signbit({})!=0)",a(0)),
             "assert"=>format!("(dn_assert({}),0)",a(0)),
             "print"=>match args[0].ty(){Ty::Str=>format!("(fwrite({}.data,1,{}.len,stdout),fputc('\\n',stdout),0)",a(0),a(0)),Ty::Bool=>format!("(puts({}?\"true\":\"false\"),0)",a(0)),Ty::Scalar(s) if s.float()=>format!("dn_print_f64((double){})",a(0)),Ty::Scalar(s) if s.signed()=>format!("(printf(\"%\" PRId64 \"\\n\",(int64_t){}),0)",a(0)),_=>format!("(printf(\"%\" PRIu64 \"\\n\",(uint64_t){}),0)",a(0))},
