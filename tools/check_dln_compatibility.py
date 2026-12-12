@@ -214,6 +214,67 @@ REVIEWED_QUIC_UPDATES = {
 }
 
 
+# Exact cumulative native/AKENGINE and Real-Time DSP revisions at e31becd.
+# Historical baseline digests and the per-function network ABI gate remain intact.
+REVIEWED_REALTIME_UPDATES = {
+    "crates/dlm_core/src/backend_c_embedding.c": (
+        ("5b64cd91b4a54309d4654d01acafcbcd98c9ecdf2b720f34d345de99dc85b0e3",),
+        "30ba00fa8cf25422e3a9a12ed2f15fc4eb34606effffe34facb78fbe7d409b74",
+        "Native window embedding retains the selected X11 event mask",
+    ),
+    "crates/dlm_core/src/backend_c_runtime.c": (
+        ("3016d7a83573a04c009ddd4a9b6f5a1b8a7079b18276f58f0fe74b8ab1e6f50e",),
+        "b2895f7a7b8b2ce8178a86d5c585f31f47389eeed8693ecb4ac5ce24ad89a70f",
+        "Native window keyboard focus, pointer capture and presentation extensions",
+    ),
+    "crates/dlm_core/src/native/build.rs": (
+        ("96d491892c36bd52f0127432b69ab6df0578e9604fa3f797474364bf958262bd",),
+        "ed5e4ba32acd3a4c85f1eca6e8be3e4edb6deb56441029aa10adc71684866062",
+        "Native build profiles and C-only CPU profile propagation",
+    ),
+    "crates/dlm_core/src/native/check.rs": (
+        ("d524a11875ddc1d881b6316073a28926d75772ec21ffdc6cd151e02c8a2dc99c",),
+        "8192af0a6922eeb95861192f752b9b6343bb214b3baa85ab79a64d25ff627036",
+        "Native OS and graphics extensions; typed DSP primitives and USize range proofs",
+    ),
+    "crates/dlm_core/src/native/emit.rs": (
+        ("ff5bf192c9ffdf52a3cd1a8282ff73c5c7ca085ec6426a31d069a8223906aed5", "4ab50592188ff2bdd88fda1f0418a08a48713a21c13a40359c2e2d2aba8b323e",),
+        "66c39b78c48fe9581587503e3745b5efa2589d1de19c7f9f4f662453ab45e26a",
+        "Native OS and graphics emission; checked arithmetic and SIMD DSP emission",
+    ),
+    "crates/dlm_core/src/native/mod.rs": (
+        ("2e9c9ad203bd2ef252fd9d0f076e1bdea8a4df548826a84422fd2098dc46d9ed",),
+        "1601d82b895cc24512edeaf9031c5304c2eff1eb87ca8a25165bd830f9f006fa",
+        "Native procedure pointer declarations",
+    ),
+    "crates/dlm_core/src/native/runtime.c": (
+        ("1b8621c82b50a824cb5fab5bfac89689a5fe7ce9e0339a8c3eb1b52946c43265",),
+        "35ba37af44b7d8aa93ea2479672c905b89f9f7f1c1c53eb5fdc09f5895b1f6eb",
+        "Native numeric parsing, SIMD reductions and cached CPU dispatch; retains SEH fix",
+    ),
+    "crates/dlm_core/src/native/syntax.rs": (
+        ("5757b4aa201ce0754f8202e22d818ddc18bad905897bd40078ccfd5f58496e16",),
+        "bfb2fec77c1cf9fdecbc3dc674faea592b28ae4682311850e5ba1143dbfed56d",
+        "Typed native procedure pointer syntax",
+    ),
+    "crates/dlm_core/src/native/vm.rs": (
+        ("bf1ad257925ec86e6cf590cd4417f14447adbe6d0452d49d161cbc7de4f15250",),
+        "bbf0ae406c9c77418de06944be89a1b10ae922abbb6acde5d27b50404388c31e",
+        "Native numeric and graphics extensions; DSP interpreter semantics",
+    ),
+    "crates/dlm_core/src/native/window.c": (
+        ("fd31c81362fb0914ba777b16653b5b7dc462232024b7c4805376dcec684adf8b",),
+        "5a6dfcfa89d0bb109fc463c00a71a59ecf3f5ebd493cec06d485174f4086f160",
+        "Native key events, software pixel presentation and surface queries",
+    ),
+    "crates/dlm_core/src/window.rs": (
+        ("1348b326b583b3b4fc0786d38234850becb7e24b588972034b861f148076ceff",),
+        "e00ec61be85157a7e46750674b85194b2cc0532b7a6b90e0b95ce295228a5663",
+        "Native window event handling and opt-in physical key transitions",
+    ),
+}
+
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -307,6 +368,10 @@ def check(root, snapshot):
                 continue
             update = REVIEWED_QUIC_UPDATES.get(relative)
             if update and expected == update[0] and current_digest == update[1]:
+                reviewed.append({"path": relative, "baseline_sha256": expected, "current_sha256": update[1], "reason": update[2]})
+                continue
+            update = REVIEWED_REALTIME_UPDATES.get(relative)
+            if update and expected in update[0] and current_digest == update[1]:
                 reviewed.append({"path": relative, "baseline_sha256": expected, "current_sha256": update[1], "reason": update[2]})
                 continue
             normalized = path.read_bytes()
