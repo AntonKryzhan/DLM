@@ -1431,7 +1431,8 @@ pub fn emit(m: &Mir, executable: bool) -> String {
     let http = m.unit.functions.iter().any(|f| f.library.as_deref() == Some("dlm.http.v1"));
     let network = http || m.unit.functions.iter().any(|f| matches!(f.library.as_deref(), Some("dlm.net.v1" | "dlm.nodes.v1")));
     let ordinary = super::bridge::lower(&m.unit).expect("verified ordinary bridge");
-    let legacy_needed = gui || ordinary.is_some();
+    let font = m.unit.functions.iter().any(|f| f.library.as_deref() == Some("dlm.font.v1"));
+    let legacy_needed = gui || font || ordinary.is_some();
     let mut out = String::new();
     if legacy_needed {
         out.push_str("static _Noreturn void dn_legacy_error(const char *);\n");
@@ -1491,6 +1492,9 @@ pub fn emit(m: &Mir, executable: bool) -> String {
     }
     if legacy_needed {
         out.push_str(include_str!("window.c"));
+    }
+    if font {
+        out.push_str(include_str!("font.c"));
     }
     if ordinary.is_some() {
         out.push_str(super::bridge::C_HELPERS);

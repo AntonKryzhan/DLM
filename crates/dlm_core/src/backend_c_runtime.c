@@ -10150,10 +10150,15 @@ static LRESULT CALLBACK dvw_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         int px = (short)LOWORD(lp), py = (short)HIWORD(lp);
         switch (m) {
         case WM_CLOSE: dvw_push(x, 1, 0, 0, 0); return dvw_handled(x,h,m,wp,lp,0);
-        case WM_LBUTTONDOWN: dvw_push(x, 2, px < 0 ? 0 : px, py < 0 ? 0 : py, 1); return dvw_handled(x,h,m,wp,lp,0);
-        case WM_RBUTTONDOWN: dvw_push(x, 2, px < 0 ? 0 : px, py < 0 ? 0 : py, 3); return dvw_handled(x,h,m,wp,lp,0);
-        case WM_LBUTTONUP: dvw_push(x, 3, px < 0 ? 0 : px, py < 0 ? 0 : py, 1); return dvw_handled(x,h,m,wp,lp,0);
-        case WM_RBUTTONUP: dvw_push(x, 3, px < 0 ? 0 : px, py < 0 ? 0 : py, 3); return dvw_handled(x,h,m,wp,lp,0);
+        case WM_LBUTTONDOWN: case WM_MBUTTONDOWN: case WM_RBUTTONDOWN:
+            if (x->key_events && !x->borrowed && GetCapture() != h) SetCapture(h);
+            dvw_push(x, 2, px < 0 ? 0 : px, py < 0 ? 0 : py, m == WM_LBUTTONDOWN ? 1 : m == WM_MBUTTONDOWN ? 2 : 3);
+            return dvw_handled(x,h,m,wp,lp,0);
+        case WM_LBUTTONUP: case WM_MBUTTONUP: case WM_RBUTTONUP:
+            dvw_push(x, 3, px < 0 ? 0 : px, py < 0 ? 0 : py, m == WM_LBUTTONUP ? 1 : m == WM_MBUTTONUP ? 2 : 3);
+            if (x->key_events && !x->borrowed && !(wp & (MK_LBUTTON|MK_MBUTTON|MK_RBUTTON)) && GetCapture() == h)
+                ReleaseCapture();
+            return dvw_handled(x,h,m,wp,lp,0);
         case WM_MOUSEMOVE: dvw_push(x, 4, px < 0 ? 0 : px, py < 0 ? 0 : py, 0); return dvw_handled(x,h,m,wp,lp,0);
         case WM_CHAR:
             if (wp >= 0xD800 && wp <= 0xDBFF) { x->hs = (unsigned)wp; return dvw_handled(x,h,m,wp,lp,0); }
