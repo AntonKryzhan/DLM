@@ -85,6 +85,7 @@ fn async_functions(m: &Mir) -> String {
             owned_params: BTreeSet::new(),
             loops: Vec::new(),
             frame: true,
+            vector_loop: false,
             range_proofs: false,
             intervals: check::USizeIntervals::new(),
         };

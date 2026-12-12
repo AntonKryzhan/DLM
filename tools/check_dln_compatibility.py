@@ -275,6 +275,45 @@ REVIEWED_REALTIME_UPDATES = {
 }
 
 
+REVIEWED_SIMD_UPDATES = {
+    "crates/dlm_core/src/native/build.rs": (
+        REVIEWED_REALTIME_UPDATES["crates/dlm_core/src/native/build.rs"][0],
+        "81673a42c41962fe4c4c2b7543b56b1d28c801e75298d50e6de87720a178e6e5",
+        "Disable compiler auto-vectorization in the explicit scalar profile",
+    ),
+    "crates/dlm_core/src/native/check.rs": (
+        REVIEWED_REALTIME_UPDATES["crates/dlm_core/src/native/check.rs"][0],
+        "2c5b38e97bfd0efc88659a8f83ec7505bcd7dcf8a7c3f8a28255452b1dd86fd3",
+        "Validate SIMD and mask types, checked operations, typed memory borrows and ABI eligibility",
+    ),
+    "crates/dlm_core/src/native/emit.rs": (
+        REVIEWED_REALTIME_UPDATES["crates/dlm_core/src/native/emit.rs"][0],
+        "84aa93df61d07cde5848a27e4290f7f597ed2dc5dbf4e364cd912367f2db3091",
+        "Emit SIMD code from verified MIR and dispatch specialized function bodies",
+    ),
+    "crates/dlm_core/src/native/mod.rs": (
+        REVIEWED_REALTIME_UPDATES["crates/dlm_core/src/native/mod.rs"][0],
+        "7dcfe87f587baa6e643f30326e95bd2f0e659825eba4ecd3d738773396ddd87c",
+        "Add mask and 16-bit SIMD types and typed MIR operations",
+    ),
+    "crates/dlm_core/src/native/runtime.c": (
+        REVIEWED_REALTIME_UPDATES["crates/dlm_core/src/native/runtime.c"][0],
+        "020d37f3eda4725fc6c8e9d4bb5c768243c1630f80ed97fb09df5cab3370ad4d",
+        "Use generated CPU feature dispatch and replace legacy float vector helpers",
+    ),
+    "crates/dlm_core/src/native/syntax.rs": (
+        REVIEWED_REALTIME_UPDATES["crates/dlm_core/src/native/syntax.rs"][0],
+        "23cf56c3f151f3ad87775d9d4bfc09313cef19a12d8f49ae40ba6f42fc17c6cc",
+        "Parse fixed-width SIMD element types and masks",
+    ),
+    "crates/dlm_core/src/native/vm.rs": (
+        REVIEWED_REALTIME_UPDATES["crates/dlm_core/src/native/vm.rs"][0],
+        "6e96b3a343ad3887d0abbfdc5e2c1c4a1f4fa6241b8cc33beb5757a6965476d9",
+        "Interpret SIMD MIR and mask values, preserving existing scalar and DSP semantics",
+    ),
+}
+
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -371,6 +410,10 @@ def check(root, snapshot):
                 reviewed.append({"path": relative, "baseline_sha256": expected, "current_sha256": update[1], "reason": update[2]})
                 continue
             update = REVIEWED_REALTIME_UPDATES.get(relative)
+            if update and expected in update[0] and current_digest == update[1]:
+                reviewed.append({"path": relative, "baseline_sha256": expected, "current_sha256": update[1], "reason": update[2]})
+                continue
+            update = REVIEWED_SIMD_UPDATES.get(relative)
             if update and expected in update[0] and current_digest == update[1]:
                 reviewed.append({"path": relative, "baseline_sha256": expected, "current_sha256": update[1], "reason": update[2]})
                 continue

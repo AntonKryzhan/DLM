@@ -72,6 +72,8 @@ fn key(t: &Ty) -> String {
         Ty::BorrowedPtr(t) => format!("bp_{}", key(t)),
         Ty::ForeignBuffer(t) => format!("foreign_{}", key(t)),
         Ty::Atomic(t) => format!("atom_{}", key(t)),
+        Ty::Simd16(f, n) => format!("simd{n}_{f:?}"),
+        Ty::Mask(n) => format!("mask{n}"),
         Ty::Simd(s, n) => format!("simd{n}_{}", s.name()),
         Ty::FnPtr(p, r) => format!(
             "fn_{}_ret_{}",
@@ -256,7 +258,7 @@ fn expr_types(e: &Expr, all: &mut BTreeSet<Ty>) {
             expr_types(a, all);
             expr_types(b, all);
         }
-        Op::Call(_, types, args) => {
+        Op::Call(_, types, args) | Op::Simd(_, types, args) => {
             for t in types {
                 collect_ty(t, all);
             }
@@ -466,6 +468,12 @@ fn typedef(
                     }
                 )
                 .unwrap();
+            }
+            Ty::Simd16(_, n) => {
+                writeln!(out, "typedef struct {c} {{ uint16_t data[{n}]; }} {c};").unwrap();
+            }
+            Ty::Mask(n) => {
+                writeln!(out, "typedef struct {c} {{ uint64_t bits[{}]; }} {c};", n.div_ceil(64)).unwrap();
             }
             Ty::Simd(s, n) => {
                 writeln!(out, "typedef struct {c} {{ {} data[{n}]; }} {c};", s.c()).unwrap();
@@ -754,6 +762,7 @@ struct Emitter<'a> {
     owned_params: BTreeSet<String>,
     loops: Vec<usize>,
     frame: bool,
+    vector_loop: bool,
     range_proofs: bool,
     intervals: check::USizeIntervals,
 }
@@ -982,6 +991,7 @@ impl Emitter<'_> {
                 };
                 format!("({{ {p}{body}; }})")
             }
+            Op::Simd(op, types, args) => self.simd(*op, types, args, e.ty()),
             Op::Call(n, types, args) => self.call(n, types, args, e.ty()),
             Op::Invoke(f, args) => {
                 let callee = self.expr(f);
@@ -1244,12 +1254,10 @@ impl Emitter<'_> {
                 format!("(dn_{n}(({t}*){dd},{dl},({t}*){sd},{sl},(const {t}*){cd},{cl},{}),0)",v[3..].join(","))
             },
             "dsp_fma"=>format!("fma{}({},{},{})",if ret==&Ty::Scalar(Scalar::F32){"f"}else{""},a(0),a(1),a(2)),
-            "simd_fma"=>{let Ty::Simd(s,lanes)=ret else{unreachable!()};format!("({{ {c} dn_v;dn_simd_fma_{}(dn_v.data,{}.data,{}.data,{}.data,{lanes});dn_v; }})",if *s==Scalar::F32{"f32"}else{"f64"},a(0),a(1),a(2))},
-            "simd_lut_linear"=>{let Ty::Simd(s,lanes)=ret else{unreachable!()};let(data,len)=storage(0);format!("({{ {c} dn_v;dn_simd_lut_{}(dn_v.data,(const {}*){data},{len},{}.data,{lanes});dn_v; }})",if *s==Scalar::F32{"f32"}else{"f64"},s.c(),a(1))},
+            "simd_lut_linear"=>{let Ty::Simd(s,lanes)=ret else{unreachable!()};let(data,len)=storage(0);let block=(*lanes).min(16);format!("({{ {c} dn_v;for(size_t j=0;j<{lanes};j+={block})dn_simd_lut_{}(dn_v.data+j,(const {}*){data},{len},{}.data+j,{block});dn_v; }})",if *s==Scalar::F32{"f32"}else{"f64"},s.c(),a(1))},
             "simd_splat"=>{let Ty::Simd(_,lanes)=ret else{unreachable!()};format!("({{ {c} dn_v;for(size_t dn_i=0;dn_i<{lanes};dn_i++)dn_v.data[dn_i]={};dn_v; }})",a(0))},
-            "simd_add"|"simd_mul"|"simd_sub"|"simd_eq"=>{let Ty::Simd(s,lanes)=ret else{unreachable!()};if n=="simd_eq"{format!("({{ {c} dn_v;for(size_t dn_i=0;dn_i<{lanes};dn_i++)dn_v.data[dn_i]=({}.data[dn_i]=={}.data[dn_i])?1.0:0.0;dn_v; }})",a(0),a(1))}else{format!("({{ {c} dn_v;dn_simd_{}(dn_v.data,{}.data,{}.data,{lanes},{});dn_v; }})",if *s==Scalar::F32{"f32"}else{"f64"},a(0),a(1),if n=="simd_mul"{1}else if n=="simd_sub"{2}else{0})}},
-            "simd_load"|"simd_load_aligned"=>{let Ty::Simd(s,lanes)=ret else{unreachable!()};let(data,len)=storage(0);let aligned=if n.ends_with("aligned"){format!("dn_aligned({data}+{},{});",a(1),(*lanes*s.bits() as usize/8).min(64))}else{String::new()};format!("({{ dn_range({},{lanes},{len});{aligned}{c} dn_v;memcpy(dn_v.data,{data}+{},sizeof dn_v);dn_v; }})",a(1),a(1))},
-            "simd_store"|"simd_store_aligned"=>{let Ty::Simd(s,lanes)=args[2].ty() else{unreachable!()};let(data,len)=storage(0);let aligned=if n.ends_with("aligned"){format!("dn_aligned({data}+{},{});",a(1),(*lanes*s.bits() as usize/8).min(64))}else{String::new()};format!("({{ dn_range({},{lanes},{len});{aligned}memcpy({data}+{},{}.data,sizeof {});0; }})",a(1),a(1),a(2),a(2))},
+            "simd_load"|"simd_load_aligned"=>{let (s,lanes)=ret.simd_storage().unwrap();let(data,len)=storage(0);let aligned=if n.ends_with("aligned"){format!("dn_aligned({data}+{},{});",a(1),(lanes*s.bits() as usize/8).min(64))}else{String::new()};format!("({{ dn_range({},{lanes},{len});{aligned}{c} dn_v;memcpy(dn_v.data,{data}+{},sizeof dn_v);dn_v; }})",a(1),a(1))},
+            "simd_store"|"simd_store_aligned"=>{let (s,lanes)=args[2].ty().simd_storage().unwrap();let(data,len)=storage(0);let aligned=if n.ends_with("aligned"){format!("dn_aligned({data}+{},{});",a(1),(lanes*s.bits() as usize/8).min(64))}else{String::new()};format!("({{ dn_range({},{lanes},{len});{aligned}memcpy({data}+{},{}.data,sizeof {});0; }})",a(1),a(1),a(2),a(2))},
             "read_le"|"read_be"=>{let s=ret.scalar().unwrap();let(data,len)=storage(0);let raw=format!("dn_binary_read({data},{len},{},{},{})",a(1),s.bits()/8,usize::from(n.ends_with("be")));if s.float(){format!("dn_{}_from_bits({raw})",if s==Scalar::F32{"f32"}else{"f64"})}else{format!("dn_{}_bits({raw})",s.name())}},
             "write_le"|"write_be"=>{let s=types[0].scalar().unwrap();let(data,len)=storage(0);let val=if s.float(){format!("dn_{}_bits({})",if s==Scalar::F32{"f32"}else{"f64"},a(2))}else{format!("(uint64_t){}",a(2))};format!("(dn_binary_write({data},{len},{},{},{val},{}),0)",a(1),s.bits()/8,usize::from(n.ends_with("be")))},
             "bits"=>format!("dn_{}_bits({})",if args[0].ty()==&Ty::Scalar(Scalar::F32){"f32"}else{"f64"},a(0)),"from_bits"=>format!("dn_{}_from_bits({})",if ret==&Ty::Scalar(Scalar::F32){"f32"}else{"f64"},a(0)),
@@ -1422,6 +1430,9 @@ impl Emitter<'_> {
                 let b = self.expr(b);
                 let lim = self.tmp();
                 let start = self.tmp();
+                let vector = self.simd_loop(n, &start, &lim, body);
+                self.vector_loop |= vector.is_some();
+                let vector = vector.unwrap_or_default();
                 self.loops.push(self.locals.len());
                 if let Some(range) = range {
                     self.intervals.insert(n.clone(), range);
@@ -1429,7 +1440,7 @@ impl Emitter<'_> {
                 let body = self.block(body);
                 self.intervals.remove(n);
                 self.loops.pop();
-                format!("{{ size_t {start}={a};size_t {lim}={b};for(size_t {}={start};{}<{lim};{}++){body} }}\n",self.local(n),self.local(n),self.local(n))
+                format!("{{ size_t {start}={a};size_t {lim}={b};{vector}for(size_t {}={start};{}<{lim};{}++){body} }}\n",self.local(n),self.local(n),self.local(n))
             }
             Stmt::Break(_) => format!("{}break;\n", self.cleanup(*self.loops.last().unwrap())),
             Stmt::Continue(_) => {
@@ -1501,6 +1512,7 @@ pub fn emit(m: &Mir, executable: bool) -> String {
         );
     }
     out.push_str(RUNTIME);
+    simd_runtime(&mut out, m);
     out.push_str(include_str!("concurrent.c"));
     if os {
         out.push_str(include_str!("os.c"));
@@ -1631,6 +1643,7 @@ pub fn emit(m: &Mir, executable: bool) -> String {
             owned_params,
             loops: vec![],
             frame: false,
+            vector_loop: false,
             range_proofs: check::range_proofs_enabled(f),
             intervals: check::USizeIntervals::new(),
         };
@@ -1654,18 +1667,8 @@ pub fn emit(m: &Mir, executable: bool) -> String {
             format!("{preamble}{}", e.block(f.body.as_ref().unwrap()))
         };
         let cleanup = e.cleanup(0);
-        writeln!(
-            out,
-            "static {} {{\n{}\n{cleanup}{}\n}}",
-            signature(f, &cname(&f.name)),
-            body,
-            if f.ret == Ty::Unit {
-                "return 0;"
-            } else {
-                "dn_fail(\"missing native return\");"
-            }
-        )
-        .unwrap();
+        let end = if f.ret == Ty::Unit { "return 0;" } else { "dn_fail(\"missing native return\");" };
+        simd_function(&mut out, f, e.vector_loop, &format!("{body}\n{cleanup}{end}"));
         let mut wrappers = vec![(format!("dn_cb_{}", f.name), "static")];
         if let Some(s) = &f.export {
             wrappers.push((s.clone(), "DN_EXPORT"));
@@ -1822,3 +1825,6 @@ include!("async_emit.rs");
 include!("shared_emit.rs");
 
 include!("parallel_emit.rs");
+
+include!("simd_emit.rs");
+include!("simd_loop.rs");

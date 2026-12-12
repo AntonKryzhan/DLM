@@ -572,6 +572,18 @@ impl Parser {
         if !self.eat("<") {
             return Ok(Ty::Record(n));
         }
+        if n == "Mask" {
+            let lanes = self.uint()?;
+            self.close_angle()?;
+            return Ok(Ty::Mask(lanes));
+        }
+        if matches!(n.as_str(), "Simd" | "Vector") && matches!(self.peek(), "F16" | "BF16") {
+            let format = if self.take().s == "F16" { Float16::F16 } else { Float16::BF16 };
+            self.need(",")?;
+            let lanes = self.uint()?;
+            self.close_angle()?;
+            return Ok(Ty::Simd16(format, lanes));
+        }
         if n == "FnPtr" {
             let mut a = vec![self.ty()?];
             while self.eat(",") {
@@ -587,7 +599,7 @@ impl Parser {
                 self.need(",")?;
                 Ty::Array(Box::new(t), self.uint()?)
             }
-            "Simd" => {
+            "Simd" | "Vector" => {
                 self.need(",")?;
                 let s = t
                     .scalar()

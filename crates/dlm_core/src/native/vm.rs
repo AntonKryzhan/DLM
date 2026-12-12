@@ -236,6 +236,8 @@ impl<'a> Vm<'a> {
                     .map(|(n, t)| (n.clone(), cell(self.zero(t))))
                     .collect(),
             ),
+            Ty::Simd16(_, n) => simd_seq(vec![Value::U(0); *n]),
+            Ty::Mask(n) => simd_seq(vec![Value::Bool(false); *n]),
             Ty::Simd(s, n) => Value::Seq(Rc::new(RefCell::new(
                 (0..*n).map(|_| cell(self.zero(&Ty::Scalar(*s)))).collect(),
             ))),
@@ -485,6 +487,10 @@ impl<'a> Vm<'a> {
                 }
                 let bv = self.expr(b, env)?;
                 binary(op, av, bv, a.ty().scalar(), "checked")
+            }
+            Op::Simd(op, types, args) => {
+                let values = args.iter().map(|a| self.expr(a, env)).collect::<Result<Vec<_>, _>>()?;
+                self.simd(*op, types, args, values, e.ty())
             }
             Op::Call(n, types, args) => {
                 let declared = self.mir.unit.shadows_intrinsic(n);
@@ -1073,7 +1079,7 @@ impl<'a> Vm<'a> {
                 let Ty::Simd(s, lanes) = ret else { unreachable!() };
                 let (t, start, len) = self.storage(v[0].clone())?;
                 let (p, po, _) = self.storage(v[1].clone())?;
-                if len == 0 || len > i32::MAX as usize || *lanes > 16 {
+                if len == 0 || len > i32::MAX as usize {
                     return Err("invalid SIMD LUT size".into());
                 }
                 let (t,p) = (t.borrow(),p.borrow());
@@ -1108,44 +1114,11 @@ impl<'a> Vm<'a> {
                     (0..*n).map(|_| cell(v[0].clone())).collect(),
                 ))))
             }
-            "simd_add" | "simd_mul" | "simd_sub" | "simd_eq" => {
-                let (a, _, _) = self.storage(v[0].clone())?;
-                let (b, _, _) = self.storage(v[1].clone())?;
-                let Ty::Simd(s, _) = ret else { unreachable!() };
-                let mut out = vec![];
-                for (x, y) in a.borrow().iter().zip(b.borrow().iter()) {
-                    let value = binary(
-                        if n == "simd_add" {
-                            "+"
-                        } else if n == "simd_mul" {
-                            "*"
-                        } else if n == "simd_sub" {
-                            "-"
-                        } else {
-                            "=="
-                        },
-                        x.borrow().clone(),
-                        y.borrow().clone(),
-                        Some(*s),
-                        "checked",
-                    )?;
-                    out.push(cell(if let Value::Bool(b) = value {
-                        if *s == Scalar::F32 {
-                            Value::F32(if b { 1.0f32 } else { 0.0f32 }.to_bits())
-                        } else {
-                            Value::F(if b { 1.0 } else { 0.0 })
-                        }
-                    } else {
-                        value
-                    }));
-                }
-                Ok(Value::Seq(Rc::new(RefCell::new(out))))
-            }
             "simd_load" | "simd_load_aligned" => {
                 let (data, start, len) = self.storage(v[0].clone())?;
                 let off = v[1].unsigned()? as usize;
-                let Ty::Simd(_, n) = ret else { unreachable!() };
-                if off > len || *n > len - off {
+                let (_, n) = ret.simd_storage().unwrap();
+                if off > len || n > len - off {
                     return Err("range out of bounds".into());
                 }
                 {
@@ -1703,3 +1676,5 @@ fn float_text(x: f64) -> String {
         )
     }
 }
+
+include!("simd_vm.rs");

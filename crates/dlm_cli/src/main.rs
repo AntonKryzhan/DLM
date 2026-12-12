@@ -54,6 +54,7 @@ fn main() {
         }
         "proof-check" if args.get(2).map(|p|network_protocol::is_certificate(p)).unwrap_or(false) => network_protocol::run_audit(&args[2..]),
         "proof-check" if args.len() == 3 => run_proof_check(&args[2]),
+        "simd-info" if args.len() == 2 => println!("{}", dlm_core::native::simd::inventory()),
         "math-plan" => math_plan_command::run(&args[2..]),
         "homology" if args.len() == 5 && args[2] == "--prime" => math_commands::homology_prime(&args[3], &args[4]),
         "homology" if args.len() == 3 => run_homology(&args[2]),
@@ -749,6 +750,7 @@ fn print_usage_and_exit(code: i32) -> ! {
     eprintln!("  dlm matrix-q-export <input.qmat> <out.qproof>");
     eprintln!("  dlm matrix-q-check <proof.qproof> [expected.qmat]");
     eprintln!("  dlm matrix-q [--bits N] [--work N] [--inverse] [--solve rhs.qmat] <matrix.qmat>");
+    eprintln!("  dlm simd-info");
     eprintln!("  dlm math-plan [list|matmul ROWS INNER COLS|fft POINTS|convolve LEFT RIGHT|ntt LEFT RIGHT|vulkan [--verify]]");
     eprintln!("  dlm homology --prime <p> <complex.simp>  # oriented Fp runtime computation");
     eprintln!("  dlm homology <complex.simp>  # exact F2 runtime computation");

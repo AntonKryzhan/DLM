@@ -47,7 +47,7 @@ pub(super) fn suspends(e: &Expr) -> bool {
         Op::Await(_) => true,
         Op::Unary(_, a) | Op::Borrow(a, _) | Op::Move(a) | Op::Field(a, _) => suspends(a),
         Op::Binary(_, a, b) | Op::Index(a, b) | Op::IndexProven(a, b) => suspends(a) || suspends(b),
-        Op::Call(_, _, a) => a.iter().any(suspends),
+        Op::Call(_, _, a) | Op::Simd(_, _, a) => a.iter().any(suspends),
         Op::Invoke(f, a) => suspends(f) || a.iter().any(suspends),
         _ => false,
     }
@@ -111,6 +111,9 @@ impl Builder<'_> {
             Op::Binary(_, a, b) | Op::Index(a, b) | Op::IndexProven(a, b) => {
                 **a = self.renamed(a);
                 **b = self.renamed(b);
+            }
+            Op::Simd(_, _, args) => {
+                for a in args { *a = self.renamed(a); }
             }
             Op::Call(n, _, args) => {
                 for (i, a) in args.iter_mut().enumerate() {
@@ -197,6 +200,19 @@ impl Builder<'_> {
                 let id = self.save(a, temps);
                 let b = self.expr(b, temps);
                 Op::Binary(n.clone(), Box::new(self.value(id, e.line)), Box::new(b))
+            }
+            Op::Simd(op, types, args) => {
+                let mut values = Vec::new();
+                for a in args {
+                    if matches!(a.op, Op::Text(_) | Op::Number(_)) {
+                        values.push(a.clone());
+                    } else {
+                        let a = self.expr(a, temps);
+                        let id = self.save(a, temps);
+                        values.push(self.value(id, e.line));
+                    }
+                }
+                Op::Simd(*op, types.clone(), values)
             }
             Op::Call(n, types, args) => {
                 let mut values = Vec::new();

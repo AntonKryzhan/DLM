@@ -155,6 +155,9 @@ pub fn build(m: &Mir, out: &Path, options: &Options, c_only: bool) -> Result<Pat
         cc.arg("-fPIC");
     }
     cc.args(&options.flags);
+    if profile == 1 {
+        cc.args(["-fno-tree-vectorize", "-fno-tree-slp-vectorize"]);
+    }
     cc.args(["-fno-fast-math", "-ffp-contract=off"]);
     let object = dest.with_extension("native.o");
     match options.artifact {

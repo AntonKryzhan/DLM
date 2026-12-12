@@ -220,7 +220,7 @@ fn root(p: &str) -> &str {
 pub(super) fn sendable(t: &Ty, records: &[Record]) -> bool {
     fn visit(t: &Ty, records: &[Record], seen: &mut BTreeSet<String>) -> bool {
         match t {
-            Ty::Scalar(_) | Ty::Bool | Ty::Unit | Ty::Simd(..) | Ty::DbPool => true,
+            Ty::Scalar(_) | Ty::Bool | Ty::Unit | Ty::Simd(..) | Ty::Simd16(..) | Ty::Mask(_) | Ty::DbPool => true,
             Ty::Future(t) | Ty::Mutex(t) | Ty::RwLock(t) => visit(t, records, seen),
             Ty::Array(t, _) | Ty::Buffer(t) | Ty::Boxed(t) | Ty::Sender(t) | Ty::Receiver(t) => visit(t, records, seen),
             Ty::Record(n) => !seen.insert(n.clone()) || records.iter().find(|r| r.name == *n)
@@ -233,7 +233,7 @@ pub(super) fn sendable(t: &Ty, records: &[Record]) -> bool {
 pub(super) fn sync_readable(t: &Ty, records: &[Record]) -> bool {
     fn visit(t: &Ty, records: &[Record], seen: &mut BTreeSet<String>) -> bool {
         match t {
-            Ty::Scalar(_) | Ty::Bool | Ty::Unit | Ty::Simd(..) | Ty::Atomic(_) | Ty::DbPool => true,
+            Ty::Scalar(_) | Ty::Bool | Ty::Unit | Ty::Simd(..) | Ty::Simd16(..) | Ty::Mask(_) | Ty::Atomic(_) | Ty::DbPool => true,
             Ty::Array(t, _) | Ty::Buffer(t) | Ty::Boxed(t) => visit(t, records, seen),
             Ty::Mutex(t) | Ty::RwLock(t) | Ty::Sender(t) | Ty::Receiver(t) => sendable(t, records),
             Ty::Record(n) => !seen.insert(n.clone()) || records.iter().find(|r| r.name == *n)
@@ -426,6 +426,8 @@ pub(super) fn layout_ty(
                 a,
             )
         }
+        Ty::Simd16(_, n) => (n.checked_mul(2).ok_or("SIMD layout overflow")?, 2),
+        Ty::Mask(n) => (n.div_ceil(64) * 8, 8),
         Ty::Simd(s, n) => {
             let z = s.bits() as usize / 8;
             let size = z.checked_mul(*n).ok_or("SIMD layout overflow")?;
@@ -514,12 +516,18 @@ pub(super) fn validate_ty(t: &Ty, records: &[Record], line: usize) -> Result<(),
             }
         }
         Ty::Simd(s, n) => {
-            if !s.float() || !matches!(*n, 2 | 4 | 8 | 16) {
-                return Err(error(
-                    line,
-                    "SIMD profiles support F32/F64 with 2, 4, 8 or 16 lanes",
-                ));
+            let width = n.checked_mul(s.bits() as usize);
+            if matches!(s, Scalar::USize | Scalar::ISize)
+                || !matches!(width, Some(64 | 128 | 256 | 512 | 1024 | 2048))
+            {
+                return Err(error(line, "SIMD requires fixed-width lanes totalling 64, 128, 256, 512, 1024 or 2048 bits"));
             }
+        }
+        Ty::Simd16(_, n) if !n.is_power_of_two() || !(4..=128).contains(n) => {
+            return Err(error(line, "F16/BF16 SIMD requires 4, 8, 16, 32, 64 or 128 lanes"));
+        }
+        Ty::Mask(n) if !n.is_power_of_two() || *n > 256 => {
+            return Err(error(line, "Mask lanes must be a power of two in 1..256"));
         }
         Ty::FnPtr(p, r) => {
             for t in p.iter().chain(std::iter::once(&**r)) {
@@ -549,6 +557,8 @@ pub(super) fn validate_ty(t: &Ty, records: &[Record], line: usize) -> Result<(),
 pub(super) fn abi(t: &Ty, records: &[Record]) -> bool {
     match t {
         Ty::Scalar(_)
+        | Ty::Simd(..)
+        | Ty::Simd16(..)
         | Ty::Bool
         | Ty::Unit
         | Ty::Handle
@@ -1095,7 +1105,24 @@ impl Check<'_> {
     }
     fn expr(&mut self, e: &mut Expr, want: Option<&Ty>, env: &mut Env) -> Result<Ty, Diagnostic> {
         let l = e.line;
+        // Resolve contextual names only once. Re-check the resulting opcode on
+        // every verification pass, including the native build trust boundary.
+        if let Op::Call(name, types, args) = &mut e.op {
+            if let Some(op) = SimdOp::parse(name) {
+                if !self.functions.iter().any(|f| f.name == *name)
+                    && !self.records.iter().any(|r| r.name == *name)
+                {
+                    e.op = Op::Simd(op, std::mem::take(types), std::mem::take(args));
+                }
+            }
+        }
         let t = match &mut e.op {
+            Op::Simd(op, types, args) => {
+                let before = env.pending.len();
+                let t = self.simd(*op, types, args, want, env, l)?;
+                env.pending.truncate(before);
+                t
+            }
             Op::Number(n) => {
                 let t = want.filter(|t| t.scalar().is_some()).cloned().unwrap_or(
                     if !n.starts_with("0x") && !n.starts_with("0X") && n.contains(['.', 'e', 'E']) {
@@ -1301,6 +1328,15 @@ impl Check<'_> {
                     }
                 }
                 let t = self.expr(a, want, env)?;
+                if matches!(t, Ty::Simd(..) | Ty::Simd16(..) | Ty::Mask(_)) {
+                    let id = if op == "-" && matches!(t, Ty::Simd(..) | Ty::Simd16(..)) { SimdOp::Neg }
+                        else { SimdOp::operator(op, matches!(t, Ty::Mask(_)))
+                            .ok_or_else(|| error(l, "invalid SIMD unary operator"))? };
+                    let result = self.simd_value(id, &t, l)?;
+                    e.op = Op::Simd(id, vec![], vec![(**a).clone()]);
+                    e.ty = Some(result.clone());
+                    return Ok(result);
+                }
                 match op.as_str() {
                     "!" if t == Ty::Bool => Ty::Bool,
                     "-" if t.scalar().is_some_and(|s| s.float() || s.signed()) => {
@@ -1317,10 +1353,18 @@ impl Check<'_> {
                 let context = if matches!(op.as_str(), "&&" | "||") {
                     Some(Ty::Bool)
                 } else {
-                    want.filter(|t| t.scalar().is_some()).cloned()
+                    want.filter(|t| matches!(t, Ty::Scalar(_) | Ty::Simd(..) | Ty::Simd16(..) | Ty::Mask(_))).cloned()
                 };
                 let at = self.expr(a, context.as_ref(), env)?;
                 self.expect(b, &at, env)?;
+                if matches!(at, Ty::Simd(..) | Ty::Simd16(..) | Ty::Mask(_)) {
+                    let id = SimdOp::operator(op, matches!(at, Ty::Mask(_)))
+                        .ok_or_else(|| error(l, "invalid SIMD binary operator"))?;
+                    let result = self.simd_value(id, &at, l)?;
+                    e.op = Op::Simd(id, vec![], vec![(**a).clone(), (**b).clone()]);
+                    e.ty = Some(result.clone());
+                    return Ok(result);
+                }
                 if ["&&", "||"].contains(&op.as_str()) {
                     if at != Ty::Bool {
                         return Err(error(l, "logical operands must be Bool"));
@@ -2692,90 +2736,6 @@ impl Check<'_> {
                 self.expect(&mut args[2], &t, env)?;
                 Ok(t)
             }
-            "simd_fma" => {
-                arity(3)?;
-                let t = self.expr(&mut args[0], want, env)?;
-                if !matches!(t, Ty::Simd(..)) {
-                    return Err(error(l, "simd_fma requires Simd"));
-                }
-                self.expect(&mut args[1], &t, env)?;
-                self.expect(&mut args[2], &t, env)?;
-                Ok(t)
-            }
-            "simd_lut_linear" => {
-                arity(2)?;
-                let t = self.expr(&mut args[1], want, env)?;
-                let Ty::Simd(s, _) = t else { return Err(error(l, "simd_lut_linear requires Simd coordinates")); };
-                let table = self.expr(&mut args[0], None, env)?;
-                if !matches!(table,Ty::Ref(ref q,_) if matches!(&**q,Ty::Buffer(v)|Ty::Array(v,_)|Ty::Slice(v,_) if **v==Ty::Scalar(s))) {
-                    return Err(error(l, "SIMD LUT requires a borrow of matching dense floating scalars"));
-                }
-                self.effect.fail = true;
-                Ok(t)
-            }
-            "simd_splat" => {
-                arity(1)?;
-                let t = types
-                    .first()
-                    .cloned()
-                    .or_else(|| want.cloned())
-                    .ok_or_else(|| error(l, "simd_splat requires Simd type"))?;
-                validate_ty(&t, self.records, l)?;
-                let Ty::Simd(s, _) = t else {
-                    return Err(error(l, "simd_splat requires Simd type"));
-                };
-                self.expect(&mut args[0], &Ty::Scalar(s), env)?;
-                Ok(t)
-            }
-            "simd_add" | "simd_mul" | "simd_sub" | "simd_eq" => {
-                arity(2)?;
-                let t = self.expr(&mut args[0], want, env)?;
-                if !matches!(t, Ty::Simd(..)) {
-                    return Err(error(l, "vector operation requires Simd"));
-                }
-                self.expect(&mut args[1], &t, env)?;
-                Ok(t)
-            }
-            "simd_load" | "simd_load_aligned" => {
-                arity(2)?;
-                let t = types
-                    .first()
-                    .cloned()
-                    .or_else(|| want.cloned())
-                    .ok_or_else(|| error(l, "simd_load requires a Simd type"))?;
-                let Ty::Simd(s, _) = t else {
-                    return Err(error(l, "simd_load requires a Simd type"));
-                };
-                let src = self.expr(&mut args[0], None, env)?;
-                if !matches!(src,Ty::Ref(ref q,_) if matches!(&**q,Ty::Buffer(v)|Ty::Array(v,_)|Ty::Slice(v,_) if **v==Ty::Scalar(s)))
-                {
-                    return Err(error(
-                        l,
-                        "simd_load requires a borrow of matching dense scalars",
-                    ));
-                }
-                self.expect(&mut args[1], &Ty::Scalar(Scalar::USize), env)?;
-                self.effect.fail = true;
-                Ok(t)
-            }
-            "simd_store" | "simd_store_aligned" => {
-                arity(3)?;
-                let t = self.expr(&mut args[2], None, env)?;
-                let Ty::Simd(s, _) = t else {
-                    return Err(error(l, "simd_store requires Simd value"));
-                };
-                let dst = self.expr(&mut args[0], None, env)?;
-                if !matches!(dst,Ty::Ref(ref q,true) if matches!(&**q,Ty::Buffer(v)|Ty::Array(v,_)|Ty::Slice(v,true) if **v==Ty::Scalar(s)))
-                {
-                    return Err(error(
-                        l,
-                        "simd_store requires an exclusive mutable scalar destination",
-                    ));
-                }
-                self.expect(&mut args[1], &Ty::Scalar(Scalar::USize), env)?;
-                self.effect.fail = true;
-                Ok(Ty::Unit)
-            }
             "read_le" | "read_be" | "write_le" | "write_be" => {
                 let write = n.starts_with("write");
                 arity(if write { 3 } else { 2 })?;
@@ -3210,7 +3170,8 @@ impl Check<'_> {
     }
 }
 pub(super) fn contextual_builtin(n: &str) -> bool {
-    matches!(n,
+    (SimdOp::parse(n).is_some() && !matches!(n, "simd_splat" | "simd_add" | "simd_mul" | "simd_eq"
+        | "simd_load" | "simd_load_aligned" | "simd_store" | "simd_store_aligned")) || matches!(n,
         "abi_fingerprint" | "cast_exact" | "parallel_for" | "parallel_map" | "log2" | "atan2" | "fmod" | "ldexp"
         | "mutex" | "rwlock" | "mutex_clone" | "rwlock_clone" | "mutex_with" | "rw_read" | "rw_write"
         | "lock_poisoned" | "lock_clear_poison" | "sleep" | "yield_now" | "select" | "block_on"
@@ -3220,7 +3181,7 @@ pub(super) fn contextual_builtin(n: &str) -> bool {
         | "dsp_sum_f64" | "dsp_dot_f64" | "dsp_fir_symmetric_f64" | "dsp_sum_f32" | "dsp_dot_f32" | "dsp_fir_symmetric_f32"
         | "dsp_polyphase_block_f32" | "dsp_polyphase_block_f64" | "dsp_biquad_bank_f32" | "dsp_biquad_bank_f64"
         | "dsp_fir_phase_f64"
-        | "dsp_fma" | "simd_fma" | "simd_sub" | "simd_lut_linear"
+        | "dsp_fma"
         | "send" | "send_timeout" | "try_send" | "receive" | "try_receive")
 }
 pub fn builtin_name(n: &str) -> bool {
@@ -3333,3 +3294,5 @@ pub fn requires_unsafe(unit: &Unit) -> bool {
         f.unsafe_ || f.library.is_some() || f.body.as_ref().is_some_and(|b| unsafe_block(b))
     })
 }
+
+include!("simd_check.rs");

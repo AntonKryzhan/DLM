@@ -106,6 +106,7 @@ fn describe(
         Ty::Array(t, _) | Ty::Buffer(t) | Ty::Slice(t, _) | Ty::ForeignBuffer(t) | Ty::Split(t) => {
             Some(metrics(t, layouts)?.0)
         }
+        Ty::Simd16(..) => Some(2),
         Ty::Simd(s, _) => Some(s.bits() as usize / 8),
         _ => None,
     };
@@ -207,6 +208,8 @@ fn encode_ty(ty: &Ty, out: &mut String, records: &mut BTreeSet<String>) {
         Ty::Atomic(t) => ("atomic", t),
         Ty::Scalar(_)
         | Ty::Simd(..)
+        | Ty::Simd16(..)
+        | Ty::Mask(_)
         | Ty::Bool
         | Ty::Unit
         | Ty::Str

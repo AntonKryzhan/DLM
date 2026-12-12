@@ -10,6 +10,8 @@ mod async_core;
 mod async_vm;
 pub mod emit;
 pub mod syntax;
+pub mod simd;
+pub use simd::{Float16, SimdOp};
 pub mod vm;
 
 use crate::{Diagnostic, DiagnosticKind, Program};
@@ -156,6 +158,8 @@ pub enum Ty {
     RawFnPtr,
     FnPtr(Vec<Ty>, Box<Ty>),
     Simd(Scalar, usize),
+    Mask(usize),
+    Simd16(Float16, usize),
     Atomic(Box<Ty>),
 }
 impl Ty {
@@ -212,6 +216,8 @@ impl Ty {
             Self::Handle => "OpaqueHandle".into(),
             Self::RawFnPtr => "RawFnPtr".into(),
             Self::Resource(t, finalizer) => format!("Resource<{},{}>", t.name(), finalizer),
+            Self::Simd16(f, n) => format!("Simd<{f:?},{n}>"),
+            Self::Mask(n) => format!("Mask<{n}>"),
             Self::Simd(s, n) => format!("Simd<{},{}>", s.name(), n),
             Self::Array(t, n) => format!("Array<{},{}>", t.name(), n),
             Self::FnPtr(p, r) => format!(
@@ -316,6 +322,7 @@ pub enum Op {
     Unary(String, Box<Expr>),
     Binary(String, Box<Expr>, Box<Expr>),
     Call(String, Vec<Ty>, Vec<Expr>),
+    Simd(SimdOp, Vec<Ty>, Vec<Expr>),
     Invoke(Box<Expr>, Vec<Expr>),
     Field(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
@@ -400,6 +407,13 @@ impl Mir {
                 f.ret.name(),
                 self.effects.get(&f.name)
             ));
+            if let Some(body) = &f.body {
+                simd::visit(body, &mut |op, e, args| {
+                    let types = args.iter().map(|a| a.ty().name()).collect::<Vec<_>>().join(", ");
+                    let guard = op.instruction().map(|i| format!(" requires {}", i.feature)).unwrap_or_default();
+                    s.push_str(&format!("    L{} {:?} {}({types}) -> {}{guard}\n", e.line, op.form(), op.name(), e.ty().name()));
+                });
+            }
         }
         s
     }

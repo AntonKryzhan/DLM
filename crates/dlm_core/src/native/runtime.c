@@ -138,44 +138,10 @@ static void dn_assert(bool c){if(!c)dn_fail("assertion failed");}
 #ifndef DN_CPU_PROFILE
 #define DN_CPU_PROFILE 0
 #endif
-static int dn_cpu_profile(void){
-#if DN_X86 && (defined(__GNUC__) || defined(__clang__))
-    if(DN_CPU_PROFILE==1)return 1;
-    if(DN_CPU_PROFILE==2)return 2;
-    static _Atomic int cached;
-    int p=atomic_load_explicit(&cached,memory_order_relaxed);
-    if(p)return p;
-    /* CPU feature tables are initialized by the compiler's startup code.
-       Cache the profile once; no CPUID or initialization in the hot path. */
-    p=DN_CPU_PROFILE!=3 && __builtin_cpu_supports("avx512f")?4:
-        __builtin_cpu_supports("avx2")?3:2;
-    atomic_store_explicit(&cached,p,memory_order_relaxed);
-    return p;
-#else
-    return 1;
-#endif
-}
+/* The emitter derives the usable features and profile from the checked
+   instruction catalogue. Keep CPU detection outside vectorized functions. */
+static int dn_cpu_profile(void);
 DN_EXPORT int dlm_native_cpu_profile(void){return dn_cpu_profile();}
-#if DN_X86 && (defined(__GNUC__) || defined(__clang__))
-__attribute__((target("sse2"))) static void dn_simd_f32_sse(float *o,const float*a,const float*b,size_t n,int op){size_t i=0;for(;i+4<=n;i+=4){__m128 x=_mm_loadu_ps(a+i),y=_mm_loadu_ps(b+i);_mm_storeu_ps(o+i,op==0?_mm_add_ps(x,y):op==1?_mm_mul_ps(x,y):_mm_sub_ps(x,y));}for(;i<n;i++)o[i]=op==0?a[i]+b[i]:op==1?a[i]*b[i]:a[i]-b[i];}
-__attribute__((target("sse2"))) static void dn_simd_f64_sse(double *o,const double*a,const double*b,size_t n,int op){size_t i=0;for(;i+2<=n;i+=2){__m128d x=_mm_loadu_pd(a+i),y=_mm_loadu_pd(b+i);_mm_storeu_pd(o+i,op==0?_mm_add_pd(x,y):op==1?_mm_mul_pd(x,y):_mm_sub_pd(x,y));}for(;i<n;i++)o[i]=op==0?a[i]+b[i]:op==1?a[i]*b[i]:a[i]-b[i];}
-__attribute__((target("avx2"))) static void dn_simd_f32_avx(float *o,const float*a,const float*b,size_t n,int op){size_t i=0;for(;i+8<=n;i+=8){__m256 x=_mm256_loadu_ps(a+i),y=_mm256_loadu_ps(b+i);_mm256_storeu_ps(o+i,op==0?_mm256_add_ps(x,y):op==1?_mm256_mul_ps(x,y):_mm256_sub_ps(x,y));}dn_simd_f32_sse(o+i,a+i,b+i,n-i,op);}
-__attribute__((target("avx2"))) static void dn_simd_f64_avx(double *o,const double*a,const double*b,size_t n,int op){size_t i=0;for(;i+4<=n;i+=4){__m256d x=_mm256_loadu_pd(a+i),y=_mm256_loadu_pd(b+i);_mm256_storeu_pd(o+i,op==0?_mm256_add_pd(x,y):op==1?_mm256_mul_pd(x,y):_mm256_sub_pd(x,y));}dn_simd_f64_sse(o+i,a+i,b+i,n-i,op);}
-__attribute__((target("avx512f"))) static void dn_simd_f32_avx512(float *o,const float*a,const float*b,size_t n,int op){size_t i=0;for(;i+16<=n;i+=16){__m512 x=_mm512_loadu_ps(a+i),y=_mm512_loadu_ps(b+i);_mm512_storeu_ps(o+i,op==0?_mm512_add_ps(x,y):op==1?_mm512_mul_ps(x,y):_mm512_sub_ps(x,y));}if(__builtin_cpu_supports("avx2"))dn_simd_f32_avx(o+i,a+i,b+i,n-i,op);else dn_simd_f32_sse(o+i,a+i,b+i,n-i,op);}
-__attribute__((target("avx512f"))) static void dn_simd_f64_avx512(double *o,const double*a,const double*b,size_t n,int op){size_t i=0;for(;i+8<=n;i+=8){__m512d x=_mm512_loadu_pd(a+i),y=_mm512_loadu_pd(b+i);_mm512_storeu_pd(o+i,op==0?_mm512_add_pd(x,y):op==1?_mm512_mul_pd(x,y):_mm512_sub_pd(x,y));}if(__builtin_cpu_supports("avx2"))dn_simd_f64_avx(o+i,a+i,b+i,n-i,op);else dn_simd_f64_sse(o+i,a+i,b+i,n-i,op);}
-#endif
-static void dn_simd_f32(float *o,const float*a,const float*b,size_t n,int op){
-#if DN_X86 && (defined(__GNUC__) || defined(__clang__))
-    int p=dn_cpu_profile();if(p==4){dn_simd_f32_avx512(o,a,b,n,op);return;}if(p==3){dn_simd_f32_avx(o,a,b,n,op);return;}if(p==2){dn_simd_f32_sse(o,a,b,n,op);return;}
-#endif
-    for(size_t i=0;i<n;i++)o[i]=op==0?a[i]+b[i]:op==1?a[i]*b[i]:a[i]-b[i];
-}
-static void dn_simd_f64(double *o,const double*a,const double*b,size_t n,int op){
-#if DN_X86 && (defined(__GNUC__) || defined(__clang__))
-    int p=dn_cpu_profile();if(p==4){dn_simd_f64_avx512(o,a,b,n,op);return;}if(p==3){dn_simd_f64_avx(o,a,b,n,op);return;}if(p==2){dn_simd_f64_sse(o,a,b,n,op);return;}
-#endif
-    for(size_t i=0;i<n;i++)o[i]=op==0?a[i]+b[i]:op==1?a[i]*b[i]:a[i]-b[i];
-}
 
 /* DSP reductions use four fixed accumulators on every CPU profile. */
 static double dn_dsp_reduce4_scalar(const double *a,const double *b,size_t n,int op){
