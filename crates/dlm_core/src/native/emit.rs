@@ -759,6 +759,8 @@ struct Emitter<'a> {
     owned_params: BTreeSet<String>,
     loops: Vec<usize>,
     frame: bool,
+    range_proofs: bool,
+    intervals: check::USizeIntervals,
 }
 impl Emitter<'_> {
     fn local(&self, n: &str) -> String {
@@ -841,8 +843,18 @@ impl Emitter<'_> {
                 } else {
                     format!("{pointer}->len")
                 };
-                let ix = self.expr(i);
-                let checked = if matches!(e.op, Op::IndexProven(..)) {
+                let proven = matches!(e.op, Op::IndexProven(..));
+                let ix = if self.range_proofs && proven {
+                    // The checker established both the index range and the
+                    // outer arithmetic of a proved affine index.
+                    if let Op::Binary(op, lhs, rhs) = &i.op {
+                        if matches!(op.as_str(), "+" | "-" | "*") {
+                            let (p, v) = self.seq(&[(**lhs).clone(), (**rhs).clone()]);
+                            format!("({{ {p}({} {op} {}); }})", v[0], v[1])
+                        } else { self.expr(i) }
+                    } else { self.expr(i) }
+                } else { self.expr(i) };
+                let checked = if proven {
                     index.clone()
                 } else {
                     format!("dn_index({index},{length})")
@@ -944,13 +956,17 @@ impl Emitter<'_> {
                 if op == "&&" || op == "||" {
                     return format!("({} {op} {})", self.expr(a), self.expr(b));
                 }
+                let proven = self.range_proofs && *e.ty() == Ty::Scalar(Scalar::USize)
+                    && check::usize_binary_interval(op, a, b, &self.intervals).is_some();
                 let (p, v) = self.seq(&[(**a).clone(), (**b).clone()]);
                 let (a, b) = (&v[0], &v[1]);
                 let s = match e.ty() {
                     Ty::Scalar(s) => Some(*s),
                     _ => None,
                 };
-                let body = if let Some(s) = s.filter(|s| !s.float()) {
+                let body = if proven {
+                    format!("({a} {op} {b})")
+                } else if let Some(s) = s.filter(|s| !s.float()) {
                     let name = match op.as_str() {
                         "+" => Some("add"),
                         "-" => Some("sub"),
@@ -1277,6 +1293,7 @@ impl Emitter<'_> {
         format!("dn_boundary {g}={{0}};jmp_buf {j};{g}.jump=&{j};{g}.previous=dn_current;{g}.foreign_marker=dn_foreign_context;dn_current=&{g};if(setjmp({j})){{dn_current={g}.previous;{}dn_boundary_end(&{g},1);dn_raise();}}\n",self.drop_scope(index))
     }
     fn block(&mut self, b: &[Stmt]) -> String {
+        let previous_intervals = self.intervals.clone();
         let owned: Vec<_> = b
             .iter()
             .filter_map(|s| {
@@ -1305,15 +1322,21 @@ impl Emitter<'_> {
         o.push_str(&self.cleanup(index));
         self.locals.pop();
         self.guards.pop();
+        self.intervals = previous_intervals;
         o.push_str("}\n");
         o
     }
     fn stmt(&mut self, s: &Stmt) -> String {
         match s {
             Stmt::Let {
-                name, ty, value, ..
+                name, ty, mutable, value, ..
             } => {
                 let code = self.expr(value);
+                if self.range_proofs && !*mutable && *ty == Ty::Scalar(Scalar::USize) {
+                    if let Some(range) = check::usize_interval(value, &self.intervals) {
+                        self.intervals.insert(name.clone(), range);
+                    }
+                }
                 if check::owned(ty, &self.mir.unit.records) {
                     format!("{}={code};\n", self.local(name))
                 } else {
@@ -1386,12 +1409,17 @@ impl Emitter<'_> {
                 format!("while({c}){body}")
             }
             Stmt::For(n, a, b, body) => {
+                let range = if self.range_proofs { check::usize_loop_interval(a, b, &self.intervals) } else { None };
                 let a = self.expr(a);
                 let b = self.expr(b);
                 let lim = self.tmp();
                 let start = self.tmp();
                 self.loops.push(self.locals.len());
+                if let Some(range) = range {
+                    self.intervals.insert(n.clone(), range);
+                }
                 let body = self.block(body);
+                self.intervals.remove(n);
                 self.loops.pop();
                 format!("{{ size_t {start}={a};size_t {lim}={b};for(size_t {}={start};{}<{lim};{}++){body} }}\n",self.local(n),self.local(n),self.local(n))
             }
@@ -1595,6 +1623,8 @@ pub fn emit(m: &Mir, executable: bool) -> String {
             owned_params,
             loops: vec![],
             frame: false,
+            range_proofs: check::range_proofs_enabled(f),
+            intervals: check::USizeIntervals::new(),
         };
         let mut preamble = String::new();
         for (n, t) in &f.params {

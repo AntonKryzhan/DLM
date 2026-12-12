@@ -448,6 +448,54 @@ fn main()->Unit{let mut b:Buffer<F64>=buffer<F64>(2);b[0]=3.0;b[1]=4.0;assert(su
     );
 }
 
+#[test]
+fn native_usize_intervals_preserve_checked_arithmetic_and_indexing() {
+    let m = mir(r#"
+fn folded(v:&Array<F64,8>)->F64 guarantees(NoAlloc,NoBlocking,NoIO,NoUnwind,BoundedWork,ThreadSafe){
+    let end:USize=4;let mut total:F64=0.0;
+    for i in 0..end {let j:USize=i*2;total=total+v[j]+v[7-j];}
+    return total;
+}
+fn shifted(v:&Buffer<F64>)->F64{
+    let mut total:F64=0.0;
+    for i in 0..len(v)-1 {total=total+v[i+1];}
+    return total;
+}
+fn unknown(v:&Array<F64,8>,i:USize)->F64{return v[i+1];}
+fn main()->Unit{
+    let mut a:Array<F64,8>=zero<Array<F64,8>>();a[0]=1.0;a[7]=2.0;
+    assert(folded(&a)==3.0);assert(unknown(&a,6)==2.0);
+    let mut b:Buffer<F64>=buffer<F64>(3);b[1]=2.0;b[2]=3.0;
+    assert(shifted(&b)==5.0);
+    print("intervals OK");
+}
+"#);
+    let c = native::emit::emit(&m, true);
+    let body = |name: &str| {
+        let marker = format!("static double dn_f_{name}(");
+        let first = c.find(&marker).unwrap();
+        let start = c[first + 1..].find(&marker).unwrap() + first + 1;
+        let end = c[start..].find("\n}\n").unwrap() + start;
+        &c[start..end]
+    };
+    let folded = body("folded");
+    assert!(!folded.contains("dn_index("));
+    assert!(!folded.contains("dn_USize_mul("));
+    assert!(!folded.contains("dn_USize_sub("));
+    let shifted = body("shifted");
+    assert!(!shifted.contains("dn_index("));
+    assert!(!shifted.contains("dn_USize_add("));
+    assert!(shifted.contains("dn_USize_sub("));
+    let unknown = body("unknown");
+    assert!(unknown.contains("dn_index("));
+    assert!(unknown.contains("dn_USize_add("));
+    let mut vm = native::vm::Vm::new(&m);
+    vm.run().unwrap();
+    assert_eq!(run_c(&m), "intervals OK\n");
+    reject("fn f(a:&Array<F64,8>,i:USize)->F64 guarantees(NoUnwind){return a[i+1];}", "NoUnwind");
+    reject("fn f()->USize guarantees(NoUnwind){return 18446744073709551615+1;}", "NoUnwind");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn errors_preserve_retained_objects_and_release_locals_under_sanitizers() {

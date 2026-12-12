@@ -85,6 +85,8 @@ fn async_functions(m: &Mir) -> String {
             owned_params: BTreeSet::new(),
             loops: Vec::new(),
             frame: true,
+            range_proofs: false,
+            intervals: check::USizeIntervals::new(),
         };
         for (pc, node) in g.nodes.iter().enumerate() {
             writeln!(out, "case {pc}:{{").unwrap();

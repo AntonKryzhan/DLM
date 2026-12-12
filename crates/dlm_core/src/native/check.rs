@@ -19,6 +19,9 @@ struct Env {
     moved: BTreeSet<String>,
     pending: Vec<Loan>,
     bounds: BTreeMap<String, String>,
+    bound_slack: BTreeMap<String, u64>,
+    intervals: USizeIntervals,
+    range_proofs: bool,
     range: Option<(usize, usize)>,
     loops: usize,
     unsafe_: usize,
@@ -91,6 +94,111 @@ fn unsafe_block(b: &[Stmt]) -> bool {
         _ => false,
     })
 }
+// Inclusive intervals for immutable native USize values. Unknown or possibly
+// overflowing expressions deliberately yield no proof.
+pub(super) type USizeIntervals = BTreeMap<String, (u64, u64)>;
+
+pub(super) fn range_proofs_enabled(f: &Function) -> bool {
+    !f.unsafe_ && !f.async_ && f.body.as_ref().is_some_and(|b| !unsafe_block(b))
+}
+
+pub(super) fn usize_interval(e: &Expr, ranges: &USizeIntervals) -> Option<(u64, u64)> {
+    if e.ty.as_ref() != Some(&Ty::Scalar(Scalar::USize)) {
+        return None;
+    }
+    match &e.op {
+        Op::Number(n) => {
+            let v = u64::try_from(integer_literal(n)?).ok()?;
+            Some((v, v))
+        }
+        Op::Name(n) => ranges.get(n).copied(),
+        Op::Binary(op, a, b) => usize_binary_interval(op, a, b, ranges),
+        Op::Call(name, _, args) if name == "len" => {
+            let ty = args.first()?.ty.as_ref()?;
+            let ty = if let Ty::Ref(inner, _) = ty { &**inner } else { ty };
+            if let Ty::Array(_, count) = ty {
+                let v = u64::try_from(*count).ok()?;
+                Some((v, v))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn usize_binary_interval(op: &str, a: &Expr, b: &Expr, ranges: &USizeIntervals) -> Option<(u64, u64)> {
+    let (al, ah) = usize_interval(a, ranges)?;
+    let (bl, bh) = usize_interval(b, ranges)?;
+    match op {
+        "+" => Some((al.checked_add(bl)?, ah.checked_add(bh)?)),
+        "-" => Some((al.checked_sub(bh)?, ah.checked_sub(bl)?)),
+        "*" => Some((al.checked_mul(bl)?, ah.checked_mul(bh)?)),
+        "/" if bl != 0 => Some((al / bh, ah / bl)),
+        "%" if bl != 0 => Some((0, ah.min(bh - 1))),
+        _ => None,
+    }
+}
+
+pub(super) fn usize_loop_interval(a: &Expr, b: &Expr, ranges: &USizeIntervals) -> Option<(u64, u64)> {
+    let lo = usize_interval(a, ranges).map_or(0, |(lo, _)| lo);
+    let hi = usize_interval(b, ranges)?.1.checked_sub(1)?;
+    (lo <= hi).then_some((lo, hi))
+}
+
+fn proved_index(a: &Expr, i: &Expr, env: &Env) -> bool {
+    if let (Some(p), Op::Name(n)) = (place(a), &i.op) {
+        if env.bounds.get(n) == Some(&p) {
+            return true;
+        }
+    }
+    if !env.range_proofs {
+        return false;
+    }
+    let ty = a.ty();
+    let ty = if let Ty::Ref(t, _) = ty { &**t } else { ty };
+    if let Ty::Array(_, count) = ty {
+        if usize_interval(i, &env.intervals).is_some_and(|(_, hi)| u128::from(hi) < *count as u128) {
+            return true;
+        }
+    }
+    // A traversal of a shared dense reference ending at len - slack also
+    // proves i + offset for any statically bounded offset <= slack.
+    if let (Op::Name(p), Op::Binary(op, lhs, rhs)) = (&a.op, &i.op) {
+        if op == "+" {
+            let candidates = [(lhs.as_ref(), rhs.as_ref()), (rhs.as_ref(), lhs.as_ref())];
+            for (counter, offset) in candidates {
+                if let Op::Name(n) = &counter.op {
+                    if env.bounds.get(n) == Some(p)
+                        && env.bound_slack.get(n).is_some_and(|slack|
+                            usize_interval(offset, &env.intervals).is_some_and(|(_, hi)| hi <= *slack))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn shared_length_bound(e: &Expr, ranges: &USizeIntervals) -> Option<(String, u64)> {
+    let Op::Binary(op, length, offset) = &e.op else { return None };
+    if op != "-" { return None; }
+    let (lo, hi) = usize_interval(offset, ranges)?;
+    if lo != hi { return None; }
+    let Op::Call(name, _, args) = &length.op else { return None };
+    if name != "len" { return None; }
+    let arg = args.first()?;
+    let Op::Name(target) = &arg.op else { return None };
+    match arg.ty() {
+        Ty::Ref(inner, false) if matches!(&**inner, Ty::Buffer(_) | Ty::Array(..) | Ty::Slice(_, false)) => (),
+        Ty::Slice(_, false) => (),
+        _ => return None,
+    }
+    Some((target.clone(), lo))
+}
+
 fn subrange(
     parent: Option<(usize, usize)>,
     child: Option<(usize, usize)>,
@@ -714,6 +822,7 @@ pub fn check(mut unit: Unit) -> Result<Mir, Vec<Diagnostic>> {
         };
         let mut env = Env::default();
         env.unsafe_ = usize::from(f.unsafe_);
+        env.range_proofs = range_proofs_enabled(f);
         for (n, t) in &f.params {
             if env
                 .vars
@@ -1241,7 +1350,9 @@ impl Check<'_> {
                         return Err(error(l, "bit operations require integer operands"));
                     }
                     if !s.float() && ["+", "-", "*", "/", "%", "<<", ">>"].contains(&op.as_str()) {
-                        self.effect.fail = true;
+                        let proven = s == Scalar::USize && env.range_proofs
+                            && usize_binary_interval(op, a, b, &env.intervals).is_some();
+                        self.effect.fail |= !proven;
                     }
                     at
                 }
@@ -1381,11 +1492,7 @@ impl Check<'_> {
                 }
                 self.expect(i, &Ty::Scalar(Scalar::USize), env)?;
                 env.pending.truncate(saved);
-                let proven = if let (Some(p), Op::Name(n)) = (place(a), &i.op) {
-                    env.bounds.get(n) == Some(&p)
-                } else {
-                    false
-                };
+                let proven = proved_index(a, i, env);
                 self.effect.fail |= !proven;
                 let t = if let Ty::Ref(t, _) = at { *t } else { at };
                 match t {
@@ -1396,11 +1503,7 @@ impl Check<'_> {
             _ => return self.expr(e, None, env),
         };
         if let Op::Index(a, i) | Op::IndexProven(a, i) = &e.op {
-            let proven = if let (Some(p), Op::Name(n)) = (place(a), &i.op) {
-                env.bounds.get(n) == Some(&p)
-            } else {
-                false
-            };
+            let proven = proved_index(a, i, env);
             e.op = if proven {
                 Op::IndexProven(a.clone(), i.clone())
             } else {
@@ -2790,6 +2893,11 @@ impl Check<'_> {
                         }
                         self.effect.blocking = true;
                     }
+                    if env.range_proofs && !*mutable && *ty == Ty::Scalar(Scalar::USize) {
+                        if let Some(range) = usize_interval(value, &env.intervals) {
+                            env.intervals.insert(name.clone(), range);
+                        }
+                    }
                     env.vars.insert(
                         name.clone(),
                         Var {
@@ -2953,6 +3061,15 @@ impl Check<'_> {
                             loans: vec![],
                         },
                     );
+                    if inner.range_proofs {
+                        if let Some(range) = usize_loop_interval(a, b, &env.intervals) {
+                            inner.intervals.insert(n.clone(), range);
+                        }
+                        if let Some((target, slack)) = shared_length_bound(b, &env.intervals) {
+                            inner.bounds.insert(n.clone(), target);
+                            inner.bound_slack.insert(n.clone(), slack);
+                        }
+                    }
                     if inner.unsafe_ == 0 && !unsafe_block(body) {
                         if let Op::Call(name, _, args) = &b.op {
                             if name == "len" {
@@ -2967,6 +3084,7 @@ impl Check<'_> {
                         }
                     } else {
                         inner.bounds.clear();
+                        inner.bound_slack.clear();
                     }
                     self.block(body, &mut inner, true)?;
                     if inner.moved != env.moved {
@@ -3000,6 +3118,7 @@ impl Check<'_> {
                 .collect();
             for n in removed {
                 env.vars.remove(&n);
+                env.intervals.remove(&n);
                 env.moved.retain(|p| root(p) != n);
             }
         }
