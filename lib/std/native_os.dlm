@@ -6,11 +6,11 @@ native {
     extern "C" fn dlm_os_arg(index: USize, output: Ptr<U8>, capacity: USize) -> USize from "dlm.os.v1" guarantees(NoUnwind);
     extern "C" fn dlm_os_monotonic_ns() -> U64 from "dlm.os.v1" guarantees(NoUnwind);
     extern "C" fn dlm_os_write_console(bytes: Ptr<U8>, count: USize, standard_error: Bool) -> I32 from "dlm.os.v1" guarantees(NoUnwind);
-    extern "C" fn dlm_os_read_open(path: Ptr<U8>, count: USize, status: Ptr<I32>) -> OpaqueHandle from "dlm.os.v1" guarantees(NoUnwind);
-    extern "C" fn dlm_os_read(reader: OpaqueHandle, bytes: Ptr<U8>, capacity: USize, count: Ptr<USize>) -> I32 from "dlm.os.v1" guarantees(NoUnwind);
-    extern "C" fn dlm_os_read_size(reader: OpaqueHandle, size: Ptr<U64>) -> I32 from "dlm.os.v1" guarantees(NoUnwind);
-    extern "C" fn dlm_os_read_seek(reader: OpaqueHandle, offset: U64) -> I32 from "dlm.os.v1" guarantees(NoUnwind);
-    extern "C" fn dlm_os_read_close(reader: OpaqueHandle) -> Unit from "dlm.os.v1" guarantees(NoUnwind);
+    extern "C" fn dlm_os_read_open(path: Ptr<U8>, count: USize, status: Ptr<I32>) -> OpaqueHandle from "dlm.os.v1" guarantees(NoUnwind,ThreadSafe);
+    extern "C" fn dlm_os_read(reader: OpaqueHandle, bytes: Ptr<U8>, capacity: USize, count: Ptr<USize>) -> I32 from "dlm.os.v1" guarantees(NoUnwind,ThreadSafe);
+    extern "C" fn dlm_os_read_size(reader: OpaqueHandle, size: Ptr<U64>) -> I32 from "dlm.os.v1" guarantees(NoUnwind,ThreadSafe);
+    extern "C" fn dlm_os_read_seek(reader: OpaqueHandle, offset: U64) -> I32 from "dlm.os.v1" guarantees(NoUnwind,ThreadSafe);
+    extern "C" fn dlm_os_read_close(reader: OpaqueHandle) -> Unit from "dlm.os.v1" guarantees(NoUnwind,ThreadSafe);
     extern "C" fn dlm_os_write_atomic(path: Ptr<U8>, path_len: USize, bytes: Ptr<U8>, count: USize) -> I32 from "dlm.os.v1" guarantees(NoUnwind);
     extern "C" fn dlm_os_writer_open(path: Ptr<U8>, count: USize, status: Ptr<I32>) -> OpaqueHandle from "dlm.os.v1" guarantees(NoUnwind);
     extern "C" fn dlm_os_writer_write(writer: OpaqueHandle, data_: Ptr<U8>, count: USize) -> I32 from "dlm.os.v1" guarantees(NoUnwind);
@@ -60,13 +60,37 @@ native {
         }
     }
 
-    fn os_read_chunk(reader: &mut OsReader, bytes: &mut Buffer<U8>) -> OsReadStep {
-        let mut count: USize = 0;
+    fn os_read_into(reader: &mut OsReader, bytes: &mut Buffer<U8>, start: USize, capacity: USize) -> OsReadStep {
         if reader.status != 0 { return OsReadStep(0,reader.status); }
+        if start > len(bytes) || capacity > len(bytes)-start { return OsReadStep(0,-1); }
+        if capacity == 0 { return OsReadStep(0,0); }
+        let mut count: USize = 0;
         unsafe {
-            let status: I32 = dlm_os_read(*resource_get(&reader.inner),data(bytes),len(bytes),as_raw(borrowed_ptr(&mut count)));
+            let status: I32 = dlm_os_read(*resource_get(&reader.inner),ptr_offset(data(bytes),start),capacity,
+                as_raw(borrowed_ptr(&mut count)));
             return OsReadStep(count,status);
         }
+    }
+
+    fn os_read_chunk(reader: &mut OsReader, bytes: &mut Buffer<U8>) -> OsReadStep {
+        let capacity: USize = len(bytes);
+        return os_read_into(reader,bytes,0,capacity);
+    }
+
+    fn os_file_read_at(path: Slice<U8>, offset: U64, bytes: &mut Buffer<U8>, start: USize,
+        capacity: USize) -> OsReadStep guarantees(ThreadSafe) {
+        let mut reader: OsReader = os_open_reader(path);
+        if reader.status != 0 { return OsReadStep(0,reader.status); }
+        if offset != 0 {
+            let status: I32 = os_read_seek(&mut reader,offset);
+            if status != 0 { return OsReadStep(0,status); }
+        }
+        return os_read_into(&mut reader,bytes,start,capacity);
+    }
+
+    fn os_file_size(path: Slice<U8>) -> OsFileSize guarantees(ThreadSafe) {
+        let reader: OsReader = os_open_reader(path);
+        return os_read_size(&reader);
     }
 
     fn os_read_size(reader: &OsReader) -> OsFileSize {
