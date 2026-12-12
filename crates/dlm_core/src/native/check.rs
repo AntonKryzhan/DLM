@@ -2610,24 +2610,56 @@ impl Check<'_> {
                     *t
                 })
             }
-            "dsp_sum_f64" | "dsp_dot_f64" | "dsp_fir_symmetric_f64" => {
-                let sum = n == "dsp_sum_f64";
+            "dsp_sum_f64" | "dsp_dot_f64" | "dsp_fir_symmetric_f64" | "dsp_sum_f32" | "dsp_dot_f32" | "dsp_fir_symmetric_f32" => {
+                let sum = n.starts_with("dsp_sum_");
+                let scalar = if n.ends_with("f32") { Scalar::F32 } else { Scalar::F64 };
                 arity(if sum { 3 } else { 5 })?;
                 let src = self.expr(&mut args[0], None, env)?;
-                if !matches!(src,Ty::Ref(ref q,_) if matches!(&**q,Ty::Buffer(v)|Ty::Array(v,_)|Ty::Slice(v,_) if **v==Ty::Scalar(Scalar::F64))) {
-                    return Err(error(l, "DSP reduction requires a borrow of dense F64 scalars"));
+                if !matches!(src,Ty::Ref(ref q,_) if matches!(&**q,Ty::Buffer(v)|Ty::Array(v,_)|Ty::Slice(v,_) if **v==Ty::Scalar(scalar))) {
+                    return Err(error(l, "DSP reduction requires a borrow of matching dense floating scalars"));
                 }
                 self.expect(&mut args[1], &Ty::Scalar(Scalar::USize), env)?;
                 if !sum {
                     let src = self.expr(&mut args[2], None, env)?;
-                    if !matches!(src,Ty::Ref(ref q,_) if matches!(&**q,Ty::Buffer(v)|Ty::Array(v,_)|Ty::Slice(v,_) if **v==Ty::Scalar(Scalar::F64))) {
-                        return Err(error(l, "DSP reduction requires a borrow of dense F64 scalars"));
+                    if !matches!(src,Ty::Ref(ref q,_) if matches!(&**q,Ty::Buffer(v)|Ty::Array(v,_)|Ty::Slice(v,_) if **v==Ty::Scalar(scalar))) {
+                        return Err(error(l, "DSP reduction requires a borrow of matching dense floating scalars"));
                     }
                     self.expect(&mut args[3], &Ty::Scalar(Scalar::USize), env)?;
                 }
                 self.expect(&mut args[if sum { 2 } else { 4 }], &Ty::Scalar(Scalar::USize), env)?;
                 self.effect.fail = true;
-                Ok(Ty::Scalar(Scalar::F64))
+                Ok(Ty::Scalar(scalar))
+            }
+            "dsp_fma" => {
+                arity(3)?;
+                let t = self.expr(&mut args[0], want, env)?;
+                if !matches!(t, Ty::Scalar(Scalar::F32 | Scalar::F64)) {
+                    return Err(error(l, "dsp_fma requires F32 or F64"));
+                }
+                self.expect(&mut args[1], &t, env)?;
+                self.expect(&mut args[2], &t, env)?;
+                Ok(t)
+            }
+            "simd_fma" => {
+                arity(3)?;
+                let t = self.expr(&mut args[0], want, env)?;
+                if !matches!(t, Ty::Simd(..)) {
+                    return Err(error(l, "simd_fma requires Simd"));
+                }
+                self.expect(&mut args[1], &t, env)?;
+                self.expect(&mut args[2], &t, env)?;
+                Ok(t)
+            }
+            "simd_lut_linear" => {
+                arity(2)?;
+                let t = self.expr(&mut args[1], want, env)?;
+                let Ty::Simd(s, _) = t else { return Err(error(l, "simd_lut_linear requires Simd coordinates")); };
+                let table = self.expr(&mut args[0], None, env)?;
+                if !matches!(table,Ty::Ref(ref q,_) if matches!(&**q,Ty::Buffer(v)|Ty::Array(v,_)|Ty::Slice(v,_) if **v==Ty::Scalar(s))) {
+                    return Err(error(l, "SIMD LUT requires a borrow of matching dense floating scalars"));
+                }
+                self.effect.fail = true;
+                Ok(t)
             }
             "simd_splat" => {
                 arity(1)?;
@@ -2643,7 +2675,7 @@ impl Check<'_> {
                 self.expect(&mut args[0], &Ty::Scalar(s), env)?;
                 Ok(t)
             }
-            "simd_add" | "simd_mul" | "simd_eq" => {
+            "simd_add" | "simd_mul" | "simd_sub" | "simd_eq" => {
                 arity(2)?;
                 let t = self.expr(&mut args[0], want, env)?;
                 if !matches!(t, Ty::Simd(..)) {
@@ -3133,7 +3165,8 @@ pub(super) fn contextual_builtin(n: &str) -> bool {
         | "spawn_child" | "spawn_blocking" | "send_async" | "receive_async" | "executor" | "spawn"
         | "join" | "task_status" | "task_cancel" | "task_wait" | "task_cancelled" | "task_sleep"
         | "sender_connected" | "sender_ready" | "receiver_connected" | "channel" | "channel_receiver" | "sender_clone" | "receiver_clone"
-        | "dsp_sum_f64" | "dsp_dot_f64" | "dsp_fir_symmetric_f64"
+        | "dsp_sum_f64" | "dsp_dot_f64" | "dsp_fir_symmetric_f64" | "dsp_sum_f32" | "dsp_dot_f32" | "dsp_fir_symmetric_f32"
+        | "dsp_fma" | "simd_fma" | "simd_sub" | "simd_lut_linear"
         | "send" | "send_timeout" | "try_send" | "receive" | "try_receive")
 }
 pub fn builtin_name(n: &str) -> bool {

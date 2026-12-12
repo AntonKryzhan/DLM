@@ -881,9 +881,9 @@ impl<'a> Vm<'a> {
                 let Value::Atomic(atomic) = cell.borrow().clone() else { unreachable!() };
                 atomic.call(n, &v[1..])
             }
-            "dsp_sum_f64" | "dsp_dot_f64" | "dsp_fir_symmetric_f64" => {
-                let sum = n == "dsp_sum_f64";
-                let fir = n == "dsp_fir_symmetric_f64";
+            "dsp_sum_f64" | "dsp_dot_f64" | "dsp_fir_symmetric_f64" | "dsp_sum_f32" | "dsp_dot_f32" | "dsp_fir_symmetric_f32" => {
+                let sum = n.starts_with("dsp_sum_");
+                let fir = n.starts_with("dsp_fir_");
                 let count = v[if sum { 2 } else { 4 }].unsigned()? as usize;
                 let (a, ast, al) = self.storage(v[0].clone())?;
                 let ao = v[1].unsigned()? as usize;
@@ -900,6 +900,25 @@ impl<'a> Vm<'a> {
                 };
                 let av = a.borrow();
                 let bv = b.borrow();
+                if n.ends_with("f32") {
+                    let mut lanes = [0.0f32; 4];
+                    for i in 0..count {
+                        self.step()?;
+                        let mut x = av[ast + ao + i].borrow().number()? as f32;
+                        if fir {
+                            x *= bv[bst + bo + i].borrow().number()? as f32 + bv[bst + bo + 2 * count - i].borrow().number()? as f32;
+                        } else if !sum {
+                            x *= bv[bst + bo + i].borrow().number()? as f32;
+                        }
+                        lanes[i & 3] += x;
+                    }
+                    let mut result = ((lanes[0] + lanes[1]) + lanes[2]) + lanes[3];
+                    if fir {
+                        let center = av[ast + ao + count].borrow().number()? as f32 * bv[bst + bo + count].borrow().number()? as f32;
+                        result = if count == 0 { center } else { result + center };
+                    }
+                    return Ok(Value::F32(result.to_bits()));
+                }
                 let mut lanes = [0.0f64; 4];
                 for i in 0..count {
                     self.step()?;
@@ -918,13 +937,69 @@ impl<'a> Vm<'a> {
                 }
                 Ok(Value::F(result))
             }
+            "dsp_fma" => {
+                let (a, b, c) = (v[0].number()?, v[1].number()?, v[2].number()?);
+                if *ret == Ty::Scalar(Scalar::F32) {
+                    Ok(Value::F32((a as f32).mul_add(b as f32, c as f32).to_bits()))
+                } else {
+                    Ok(Value::F(a.mul_add(b, c)))
+                }
+            }
+            "simd_fma" => {
+                let Ty::Simd(s, lanes) = ret else { unreachable!() };
+                let (a, ao, _) = self.storage(v[0].clone())?;
+                let (b, bo, _) = self.storage(v[1].clone())?;
+                let (c, co, _) = self.storage(v[2].clone())?;
+                let (a,b,c) = (a.borrow(),b.borrow(),c.borrow());
+                let mut out = Vec::with_capacity(*lanes);
+                for i in 0..*lanes {
+                    let x = a[ao+i].borrow().number()?;
+                    let y = b[bo+i].borrow().number()?;
+                    let z = c[co+i].borrow().number()?;
+                    out.push(cell(if *s == Scalar::F32 { Value::F32((x as f32).mul_add(y as f32,z as f32).to_bits()) } else { Value::F(x.mul_add(y,z)) }));
+                }
+                Ok(Value::Seq(Rc::new(RefCell::new(out))))
+            }
+            "simd_lut_linear" => {
+                let Ty::Simd(s, lanes) = ret else { unreachable!() };
+                let (t, start, len) = self.storage(v[0].clone())?;
+                let (p, po, _) = self.storage(v[1].clone())?;
+                if len == 0 || len > i32::MAX as usize || *lanes > 16 {
+                    return Err("invalid SIMD LUT size".into());
+                }
+                let (t,p) = (t.borrow(),p.borrow());
+                let mut coordinates = Vec::with_capacity(*lanes);
+                for i in 0..*lanes {
+                    let x = p[po+i].borrow().number()?;
+                    if !x.is_finite() || x < 0.0 || x > (len-1) as f64 {
+                        return Err("LUT coordinate out of bounds".into());
+                    }
+                    let j = x as usize;
+                    coordinates.push((j,x-j as f64));
+                }
+                let mut out = Vec::with_capacity(*lanes);
+                for (j,f) in coordinates {
+                    let x = t[start+j].borrow().clone();
+                    if f == 0.0 {
+                        out.push(cell(x));
+                    } else {
+                        let y = t[start+j+1].borrow().number()?;
+                        let x = x.number()?;
+                        out.push(cell(if *s == Scalar::F32 {
+                            let (x,y,f) = (x as f32,y as f32,f as f32);
+                            Value::F32((x+f*(y-x)).to_bits())
+                        } else { Value::F(x+f*(y-x)) }));
+                    }
+                }
+                Ok(Value::Seq(Rc::new(RefCell::new(out))))
+            }
             "simd_splat" => {
                 let Ty::Simd(_, n) = ret else { unreachable!() };
                 Ok(Value::Seq(Rc::new(RefCell::new(
                     (0..*n).map(|_| cell(v[0].clone())).collect(),
                 ))))
             }
-            "simd_add" | "simd_mul" | "simd_eq" => {
+            "simd_add" | "simd_mul" | "simd_sub" | "simd_eq" => {
                 let (a, _, _) = self.storage(v[0].clone())?;
                 let (b, _, _) = self.storage(v[1].clone())?;
                 let Ty::Simd(s, _) = ret else { unreachable!() };
@@ -935,6 +1010,8 @@ impl<'a> Vm<'a> {
                             "+"
                         } else if n == "simd_mul" {
                             "*"
+                        } else if n == "simd_sub" {
+                            "-"
                         } else {
                             "=="
                         },

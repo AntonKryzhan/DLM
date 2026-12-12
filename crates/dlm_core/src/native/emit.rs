@@ -1,6 +1,6 @@
 use super::*;
 use std::fmt::Write;
-pub const RUNTIME: &str = include_str!("runtime.c");
+pub const RUNTIME: &str = concat!(include_str!("runtime.c"), "\n", include_str!("advanced_dsp.c"));
 pub fn c_type(t: &Ty) -> String {
     match t {
         Ty::Scalar(s) => s.c().into(),
@@ -1236,10 +1236,13 @@ impl Emitter<'_> {
             "fn_ptr_cast"=>format!("({{ if(!{})dn_fail(\"null foreign function pointer\");({c}){}; }})",a(0),a(0)),
             "atomic"=>{if let Ty::Atomic(t)=ret{if **t==Ty::Scalar(Scalar::F32){format!("dn_f32_bits({})",a(0))}else{a(0)}}else{unreachable!()}},
             "atomic_load"|"atomic_store"|"atomic_exchange"|"atomic_compare_exchange"|"atomic_is_lock_free"=>{let Ty::Ref(t,_)=args[0].ty() else{unreachable!()};let Ty::Atomic(t)=&**t else{unreachable!()};let fl=**t==Ty::Scalar(Scalar::F32);let val=|i:usize|if fl{format!("dn_f32_bits({})",a(i))}else{a(i)};let raw=match n{"atomic_load"=>format!("atomic_load_explicit({},{})",a(0),a(1)),"atomic_store"=>format!("(atomic_store_explicit({},{},{}),0)",a(0),val(1),a(2)),"atomic_exchange"=>format!("atomic_exchange_explicit({},{},{})",a(0),val(1),a(2)),"atomic_compare_exchange"=>format!("({{ {} dn_expected={};atomic_compare_exchange_strong_explicit({},&dn_expected,{},{},{}); }})",if fl{"uint32_t".into()}else{c_type(t)},val(1),a(0),val(2),a(3),a(4)),_=>format!("atomic_is_lock_free({})",a(0))};if fl&&(n=="atomic_load"||n=="atomic_exchange"){format!("dn_f32_from_bits({raw})")}else{raw}},
-            "dsp_sum_f64"=>{let(data,len)=storage(0);format!("dn_dsp_sum_f64((const double*){data},{len},{},{})",a(1),a(2))},
-            "dsp_dot_f64"|"dsp_fir_symmetric_f64"=>{let(ad,al)=storage(0);let(bd,bl)=storage(2);format!("dn_{n}((const double*){ad},{al},{},(const double*){bd},{bl},{},{})",a(1),a(3),a(4))},
+            "dsp_sum_f64"|"dsp_sum_f32"=>{let(data,len)=storage(0);format!("dn_{n}((const {c}*){data},{len},{},{})",a(1),a(2))},
+            "dsp_dot_f64"|"dsp_fir_symmetric_f64"|"dsp_dot_f32"|"dsp_fir_symmetric_f32"=>{let(ad,al)=storage(0);let(bd,bl)=storage(2);format!("dn_{n}((const {c}*){ad},{al},{},(const {c}*){bd},{bl},{},{})",a(1),a(3),a(4))},
+            "dsp_fma"=>format!("fma{}({},{},{})",if ret==&Ty::Scalar(Scalar::F32){"f"}else{""},a(0),a(1),a(2)),
+            "simd_fma"=>{let Ty::Simd(s,lanes)=ret else{unreachable!()};format!("({{ {c} dn_v;dn_simd_fma_{}(dn_v.data,{}.data,{}.data,{}.data,{lanes});dn_v; }})",if *s==Scalar::F32{"f32"}else{"f64"},a(0),a(1),a(2))},
+            "simd_lut_linear"=>{let Ty::Simd(s,lanes)=ret else{unreachable!()};let(data,len)=storage(0);format!("({{ {c} dn_v;dn_simd_lut_{}(dn_v.data,(const {}*){data},{len},{}.data,{lanes});dn_v; }})",if *s==Scalar::F32{"f32"}else{"f64"},s.c(),a(1))},
             "simd_splat"=>{let Ty::Simd(_,lanes)=ret else{unreachable!()};format!("({{ {c} dn_v;for(size_t dn_i=0;dn_i<{lanes};dn_i++)dn_v.data[dn_i]={};dn_v; }})",a(0))},
-            "simd_add"|"simd_mul"|"simd_eq"=>{let Ty::Simd(s,lanes)=ret else{unreachable!()};if n=="simd_eq"{format!("({{ {c} dn_v;for(size_t dn_i=0;dn_i<{lanes};dn_i++)dn_v.data[dn_i]=({}.data[dn_i]=={}.data[dn_i])?1.0:0.0;dn_v; }})",a(0),a(1))}else{format!("({{ {c} dn_v;dn_simd_{}(dn_v.data,{}.data,{}.data,{lanes},{});dn_v; }})",if *s==Scalar::F32{"f32"}else{"f64"},a(0),a(1),usize::from(n=="simd_mul"))}},
+            "simd_add"|"simd_mul"|"simd_sub"|"simd_eq"=>{let Ty::Simd(s,lanes)=ret else{unreachable!()};if n=="simd_eq"{format!("({{ {c} dn_v;for(size_t dn_i=0;dn_i<{lanes};dn_i++)dn_v.data[dn_i]=({}.data[dn_i]=={}.data[dn_i])?1.0:0.0;dn_v; }})",a(0),a(1))}else{format!("({{ {c} dn_v;dn_simd_{}(dn_v.data,{}.data,{}.data,{lanes},{});dn_v; }})",if *s==Scalar::F32{"f32"}else{"f64"},a(0),a(1),if n=="simd_mul"{1}else if n=="simd_sub"{2}else{0})}},
             "simd_load"|"simd_load_aligned"=>{let Ty::Simd(s,lanes)=ret else{unreachable!()};let(data,len)=storage(0);let aligned=if n.ends_with("aligned"){format!("dn_aligned({data}+{},{});",a(1),(*lanes*s.bits() as usize/8).min(64))}else{String::new()};format!("({{ dn_range({},{lanes},{len});{aligned}{c} dn_v;memcpy(dn_v.data,{data}+{},sizeof dn_v);dn_v; }})",a(1),a(1))},
             "simd_store"|"simd_store_aligned"=>{let Ty::Simd(s,lanes)=args[2].ty() else{unreachable!()};let(data,len)=storage(0);let aligned=if n.ends_with("aligned"){format!("dn_aligned({data}+{},{});",a(1),(*lanes*s.bits() as usize/8).min(64))}else{String::new()};format!("({{ dn_range({},{lanes},{len});{aligned}memcpy({data}+{},{}.data,sizeof {});0; }})",a(1),a(1),a(2),a(2))},
             "read_le"|"read_be"=>{let s=ret.scalar().unwrap();let(data,len)=storage(0);let raw=format!("dn_binary_read({data},{len},{},{},{})",a(1),s.bits()/8,usize::from(n.ends_with("be")));if s.float(){format!("dn_{}_from_bits({raw})",if s==Scalar::F32{"f32"}else{"f64"})}else{format!("dn_{}_bits({raw})",s.name())}},

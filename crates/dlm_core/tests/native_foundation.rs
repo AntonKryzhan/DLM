@@ -449,6 +449,52 @@ fn main()->Unit{let mut b:Buffer<F64>=buffer<F64>(2);b[0]=3.0;b[1]=4.0;assert(su
 }
 
 #[test]
+fn advanced_dsp_simd_matches_reference_and_rejects_bad_types() {
+    let m = mir(r#"
+fn main()->Unit{
+    let mut a:Array<F32,16>=zero<Array<F32,16>>();let mut b:Array<F32,33>=zero<Array<F32,33>>();
+    for i in 0..16 {a[i]=2.0;}
+    for i in 0..33 {b[i]=3.0;}
+    assert(dsp_sum_f32(&a,0,16)==32.0);
+    assert(dsp_dot_f32(&a,0,&b,0,16)==96.0);
+    assert(dsp_fir_symmetric_f32(&a,0,&b,0,15)==186.0);
+    let mut d:Array<F64,17>=zero<Array<F64,17>>();
+    for i in 0..17 {d[i]=F64(i);}
+    assert(dsp_sum_f64(&d,0,17)==136.0);
+    assert(dsp_dot_f64(&d,0,&d,0,17)==1496.0);
+    assert(dsp_fir_symmetric_f64(&d,0,&d,0,8)==512.0);
+    let x:Simd<F32,16>=simd_splat<Simd<F32,16>>(2.0);
+    let y:Simd<F32,16>=simd_splat<Simd<F32,16>>(3.0);
+    let z:Simd<F32,16>=simd_fma(x,y,simd_sub(y,x));
+    let mut o:Array<F32,16>=zero<Array<F32,16>>();simd_store(&mut o,0,z);
+    assert(o[0]==7.0);assert(o[15]==7.0);
+    let p:Simd<F64,8>=simd_splat<Simd<F64,8>>(3.25);
+    let v:Simd<F64,8>=simd_lut_linear(&d,p);
+    let mut q:Array<F64,8>=zero<Array<F64,8>>();simd_store(&mut q,0,v);
+    assert(q[0]==3.25);assert(q[7]==3.25);
+    let last:Simd<F64,8>=simd_splat<Simd<F64,8>>(16.0);
+    simd_store(&mut q,0,simd_lut_linear(&d,last));assert(q[7]==16.0);
+    assert(dsp_fma(F64(2.0),F64(3.0),F64(1.0))==7.0);
+    print("advanced SIMD OK");
+}
+"#);
+    let mut vm = native::vm::Vm::new(&m);
+    vm.run().unwrap();
+    assert_eq!(run_c(&m), "advanced SIMD OK\n");
+    reject("fn f(a:&Array<F32,4>)->F64{return dsp_sum_f64(a,0,4);}", "matching dense");
+    reject("fn f()->USize{return dsp_fma(USize(1),USize(2),USize(3));}", "F32 or F64");
+    let bad = mir(r#"
+fn main()->Unit{
+    let a:Array<F64,2>=zero<Array<F64,2>>();
+    let p:Simd<F64,2>=simd_splat<Simd<F64,2>>(2.0);
+    let v:Simd<F64,2>=simd_lut_linear(&a,p);
+}
+"#);
+    let mut vm = native::vm::Vm::new(&bad);
+    assert!(vm.run().is_err());
+}
+
+#[test]
 fn native_usize_intervals_preserve_checked_arithmetic_and_indexing() {
     let m = mir(r#"
 fn folded(v:&Array<F64,8>)->F64 guarantees(NoAlloc,NoBlocking,NoIO,NoUnwind,BoundedWork,ThreadSafe){
