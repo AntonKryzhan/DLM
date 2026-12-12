@@ -172,6 +172,82 @@ static void dn_simd_f64(double *o,const double*a,const double*b,size_t n,int op)
     for(size_t i=0;i<n;i++)o[i]=op==0?a[i]+b[i]:a[i]*b[i];
 }
 
+/* DSP reductions use four fixed accumulators on every CPU profile. */
+static double dn_dsp_reduce4_scalar(const double *a,const double *b,size_t n,int op){
+    double s[4]={0};
+    for(size_t i=0;i<n;i++){
+        double x=a[i];
+        if(op==1)x*=b[i];
+        else if(op==2)x*=b[i]+b[2*n-i];
+        s[i&3]+=x;
+    }
+    return ((s[0]+s[1])+s[2])+s[3];
+}
+#if DN_X86 && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("sse2"))) static double dn_dsp_reduce4_sse(const double *a,const double *b,size_t n,int op){
+    __m128d s0=_mm_setzero_pd(),s1=_mm_setzero_pd();
+    size_t i=0;
+    for(;n-i>=4;i+=4){
+        __m128d x0=_mm_loadu_pd(a+i),x1=_mm_loadu_pd(a+i+2);
+        if(op==1){
+            x0=_mm_mul_pd(x0,_mm_loadu_pd(b+i));x1=_mm_mul_pd(x1,_mm_loadu_pd(b+i+2));
+        }else if(op==2){
+            __m128d r0=_mm_loadu_pd(b+2*n-i-1),r1=_mm_loadu_pd(b+2*n-i-3);
+            x0=_mm_mul_pd(x0,_mm_add_pd(_mm_loadu_pd(b+i),_mm_shuffle_pd(r0,r0,1)));
+            x1=_mm_mul_pd(x1,_mm_add_pd(_mm_loadu_pd(b+i+2),_mm_shuffle_pd(r1,r1,1)));
+        }
+        s0=_mm_add_pd(s0,x0);s1=_mm_add_pd(s1,x1);
+    }
+    double s[4];_mm_storeu_pd(s,s0);_mm_storeu_pd(s+2,s1);
+    for(;i<n;i++){
+        double x=a[i];if(op==1)x*=b[i];else if(op==2)x*=b[i]+b[2*n-i];
+        s[i&3]+=x;
+    }
+    return ((s[0]+s[1])+s[2])+s[3];
+}
+__attribute__((target("avx2"))) static double dn_dsp_reduce4_avx(const double *a,const double *b,size_t n,int op){
+    __m256d sum=_mm256_setzero_pd();size_t i=0;
+    for(;n-i>=4;i+=4){
+        __m256d x=_mm256_loadu_pd(a+i);
+        if(op==1)x=_mm256_mul_pd(x,_mm256_loadu_pd(b+i));
+        else if(op==2){
+            __m256d r=_mm256_permute4x64_pd(_mm256_loadu_pd(b+2*n-i-3),0x1b);
+            x=_mm256_mul_pd(x,_mm256_add_pd(_mm256_loadu_pd(b+i),r));
+        }
+        sum=_mm256_add_pd(sum,x);
+    }
+    double s[4];_mm256_storeu_pd(s,sum);
+    for(;i<n;i++){
+        double x=a[i];if(op==1)x*=b[i];else if(op==2)x*=b[i]+b[2*n-i];
+        s[i&3]+=x;
+    }
+    return ((s[0]+s[1])+s[2])+s[3];
+}
+#endif
+static double dn_dsp_reduce4(const double *a,const double *b,size_t n,int op){
+#if DN_X86 && (defined(__GNUC__) || defined(__clang__))
+    int p=dn_cpu_profile();
+    if(n>=4 && p>=3 && __builtin_cpu_supports("avx2"))return dn_dsp_reduce4_avx(a,b,n,op);
+    if(n>=4 && p>=2)return dn_dsp_reduce4_sse(a,b,n,op);
+#endif
+    return dn_dsp_reduce4_scalar(a,b,n,op);
+}
+static double dn_dsp_sum_f64(const double *a,size_t al,size_t ao,size_t n){
+    dn_range(ao,n,al);if(!n)return 0.0;
+    return dn_dsp_reduce4(a+ao,NULL,n,0);
+}
+static double dn_dsp_dot_f64(const double *a,size_t al,size_t ao,const double *b,size_t bl,size_t bo,size_t n){
+    dn_range(ao,n,al);dn_range(bo,n,bl);if(!n)return 0.0;
+    return dn_dsp_reduce4(a+ao,b+bo,n,1);
+}
+static double dn_dsp_fir_symmetric_f64(const double *a,size_t al,size_t ao,const double *b,size_t bl,size_t bo,size_t half){
+    if(half>(SIZE_MAX-1)/2)dn_fail("range out of bounds");
+    dn_range(ao,half+1,al);dn_range(bo,2*half+1,bl);
+    a+=ao;b+=bo;
+    if(!half)return a[0]*b[0];
+    return dn_dsp_reduce4(a,b,half,2)+a[half]*b[half];
+}
+
 static _Atomic uint64_t dn_next_thread=1;
 static DN_TLS uint64_t dn_thread;
 static uint64_t dn_thread_id(void){if(!dn_thread){dn_thread=atomic_fetch_add_explicit(&dn_next_thread,1,memory_order_relaxed);if(!dn_thread)dn_fail("thread identity exhausted");}return dn_thread;}

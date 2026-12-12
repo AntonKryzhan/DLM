@@ -2507,6 +2507,25 @@ impl Check<'_> {
                     *t
                 })
             }
+            "dsp_sum_f64" | "dsp_dot_f64" | "dsp_fir_symmetric_f64" => {
+                let sum = n == "dsp_sum_f64";
+                arity(if sum { 3 } else { 5 })?;
+                let src = self.expr(&mut args[0], None, env)?;
+                if !matches!(src,Ty::Ref(ref q,_) if matches!(&**q,Ty::Buffer(v)|Ty::Array(v,_)|Ty::Slice(v,_) if **v==Ty::Scalar(Scalar::F64))) {
+                    return Err(error(l, "DSP reduction requires a borrow of dense F64 scalars"));
+                }
+                self.expect(&mut args[1], &Ty::Scalar(Scalar::USize), env)?;
+                if !sum {
+                    let src = self.expr(&mut args[2], None, env)?;
+                    if !matches!(src,Ty::Ref(ref q,_) if matches!(&**q,Ty::Buffer(v)|Ty::Array(v,_)|Ty::Slice(v,_) if **v==Ty::Scalar(Scalar::F64))) {
+                        return Err(error(l, "DSP reduction requires a borrow of dense F64 scalars"));
+                    }
+                    self.expect(&mut args[3], &Ty::Scalar(Scalar::USize), env)?;
+                }
+                self.expect(&mut args[if sum { 2 } else { 4 }], &Ty::Scalar(Scalar::USize), env)?;
+                self.effect.fail = true;
+                Ok(Ty::Scalar(Scalar::F64))
+            }
             "simd_splat" => {
                 arity(1)?;
                 let t = types
@@ -2995,6 +3014,7 @@ pub(super) fn contextual_builtin(n: &str) -> bool {
         | "spawn_child" | "spawn_blocking" | "send_async" | "receive_async" | "executor" | "spawn"
         | "join" | "task_status" | "task_cancel" | "task_wait" | "task_cancelled" | "task_sleep"
         | "sender_connected" | "sender_ready" | "receiver_connected" | "channel" | "channel_receiver" | "sender_clone" | "receiver_clone"
+        | "dsp_sum_f64" | "dsp_dot_f64" | "dsp_fir_symmetric_f64"
         | "send" | "send_timeout" | "try_send" | "receive" | "try_receive")
 }
 pub fn builtin_name(n: &str) -> bool {

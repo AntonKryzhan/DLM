@@ -881,6 +881,43 @@ impl<'a> Vm<'a> {
                 let Value::Atomic(atomic) = cell.borrow().clone() else { unreachable!() };
                 atomic.call(n, &v[1..])
             }
+            "dsp_sum_f64" | "dsp_dot_f64" | "dsp_fir_symmetric_f64" => {
+                let sum = n == "dsp_sum_f64";
+                let fir = n == "dsp_fir_symmetric_f64";
+                let count = v[if sum { 2 } else { 4 }].unsigned()? as usize;
+                let (a, ast, al) = self.storage(v[0].clone())?;
+                let ao = v[1].unsigned()? as usize;
+                let an = if fir { count.checked_add(1).ok_or("range out of bounds")? } else { count };
+                if ao > al || an > al - ao { return Err("range out of bounds".into()); }
+                let (b, bst, bo) = if sum {
+                    (a.clone(), ast, ao)
+                } else {
+                    let (b, bst, bl) = self.storage(v[2].clone())?;
+                    let bo = v[3].unsigned()? as usize;
+                    let bn = if fir { count.checked_mul(2).and_then(|x| x.checked_add(1)).ok_or("range out of bounds")? } else { count };
+                    if bo > bl || bn > bl - bo { return Err("range out of bounds".into()); }
+                    (b, bst, bo)
+                };
+                let av = a.borrow();
+                let bv = b.borrow();
+                let mut lanes = [0.0f64; 4];
+                for i in 0..count {
+                    self.step()?;
+                    let mut x = av[ast + ao + i].borrow().number()?;
+                    if fir {
+                        x *= bv[bst + bo + i].borrow().number()? + bv[bst + bo + 2 * count - i].borrow().number()?;
+                    } else if !sum {
+                        x *= bv[bst + bo + i].borrow().number()?;
+                    }
+                    lanes[i & 3] += x;
+                }
+                let mut result = ((lanes[0] + lanes[1]) + lanes[2]) + lanes[3];
+                if fir {
+                    let center = av[ast + ao + count].borrow().number()? * bv[bst + bo + count].borrow().number()?;
+                    result = if count == 0 { center } else { result + center };
+                }
+                Ok(Value::F(result))
+            }
             "simd_splat" => {
                 let Ty::Simd(_, n) = ret else { unreachable!() };
                 Ok(Value::Seq(Rc::new(RefCell::new(
