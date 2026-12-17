@@ -97,7 +97,11 @@ jobs:
           $env:DLM_LIBGNUTLS = "${{ runner.temp }}\msys64\ucrt64\bin\libgnutls-30.dll"
           $env:DLM_LIBHOGWEED = (Get-ChildItem "${{ runner.temp }}\msys64\ucrt64\bin\libhogweed-*.dll" | Sort-Object Name -Descending | Select-Object -First 1).FullName
           $env:DLM_LIBCURL = "${{ runner.temp }}\msys64\ucrt64\bin\libcurl-4.dll"
-          ./tools/build_windows.ps1 -TestOnly -TestTargets @('apps', 'os_records', 'audit_project', 'native_foundation', 'native_simd')
+          $env:DLM_LIBSQLITE = "${{ runner.temp }}\msys64\ucrt64\bin\libsqlite3-0.dll"
+          if (-not (Test-Path $env:DLM_LIBSQLITE)) { throw "SQLite DLL is missing" }
+          $env:DLM_TEST_HTTP_TLS = "1"
+          Get-Command openssl -ErrorAction Stop | Out-Null
+          ./tools/build_windows.ps1 -TestOnly -TestTargets @('apps', 'os_records', 'audit_project', 'native_foundation', 'native_simd', 'native_async', 'native_s2')
       - name: Build native Windows executables
         shell: pwsh
         run: |

@@ -196,7 +196,7 @@ native {
         return await send_async(move output,HttpEvent(4,0,0,false,false,false,buffer<U8>(0)));
     }
     async fn http_socket_receive(input: Receiver<HttpBody>) -> HttpSocketMessage {
-        let event: HttpBody = await receive_async(move input);
+        let event: HttpBody = await receive_async_or(move input,HttpBody(buffer<U8>(0),9));
         if event.status < I32(100) { return HttpSocketMessage(move event.bytes,0,false,false,event.status); }
         let code: U32 = cast<U32>(event.status-I32(100));
         return HttpSocketMessage(move event.bytes,code & U32(15),(code & U32(16)) != U32(0),(code & U32(32)) != U32(0),0);

@@ -835,6 +835,7 @@ pub(super) fn intrinsic(
             | "spawn_child"
             | "send_async"
             | "receive_async"
+            | "receive_async_or"
             | "executor"
             | "join"
             | "task_status"
@@ -919,11 +920,11 @@ pub(super) fn intrinsic(
                 };
                 Value::Future(Future::send(e.clone(), Wire::take(v[1].clone())?))
             }
-            "receive_async" => {
+            "receive_async" | "receive_async_or" => {
                 let Value::Endpoint(e) = &v[0] else {
                     unreachable!()
                 };
-                Value::Future(Future::receive(e.clone()))
+                Value::Future(Future::receive(e.clone(), if name == "receive_async_or" { Some(Wire::take(v[1].clone())?) } else { None }))
             }
             "executor" => Value::Executor(Executor::open(
                 v[0].unsigned()? as usize,

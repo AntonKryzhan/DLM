@@ -323,6 +323,50 @@ REVIEWED_ARRAY_UPDATES = {
 }
 
 
+REVIEWED_ASYNC_CLOSE_UPDATES = {
+    "crates/dlm_core/src/native/check.rs": (
+        REVIEWED_SIMD_UPDATES["crates/dlm_core/src/native/check.rs"][0],
+        "bc8b89f7119ff779d201421a247912de42d29470be1710ae17dc325cdbd7a5d0",
+        "Check typed asynchronous receive fallback with owned message semantics",
+    ),
+    "crates/dlm_core/src/native/emit.rs": (
+        REVIEWED_ARRAY_UPDATES["crates/dlm_core/src/native/emit.rs"][0],
+        "c5af8ad6b17fb3bf43b5e29605a4036469fec3a819b5fad86392a05a92ecedcf",
+        "Emit typed asynchronous receive fallback while preserving existing receive semantics",
+    ),
+}
+
+
+# The ordering is deliberate: historical reasons remain stable, including
+# entries whose successor is also explicitly reviewed.
+REVIEWED_UPDATE_GROUPS = (
+    (REVIEWED_SOURCE_UPDATES, None),
+    (REVIEWED_NATIVE_S2_UPDATES, None),
+    (REVIEWED_WINDOWS_SEH_UPDATES, None),
+    (REVIEWED_MATH_UPDATES, "v0.151.0 Riemann theorem binding, math dispatch and math compute integration"),
+    (REVIEWED_CPU_VULKAN_UPDATES, "v0.152.0 CPU kernel and Vulkan hardware compute integration"),
+    (REVIEWED_QUIC_UPDATES, None),
+    (REVIEWED_REALTIME_UPDATES, None),
+    (REVIEWED_SIMD_UPDATES, None),
+    (REVIEWED_ARRAY_UPDATES, None),
+    (REVIEWED_ASYNC_CLOSE_UPDATES, None),
+)
+
+
+def reviewed_source_update(relative, expected, current_digest):
+    for updates, reason in REVIEWED_UPDATE_GROUPS:
+        update = updates.get(relative)
+        if not update:
+            continue
+        baselines, approved = update[:2]
+        if isinstance(baselines, str):
+            baselines = (baselines,)
+        if expected in baselines and current_digest == approved:
+            return {"path": relative, "baseline_sha256": expected, "current_sha256": approved,
+                    "reason": reason if reason is not None else update[2]}
+    return None
+
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -390,54 +434,23 @@ def check(root, snapshot):
         path = inside(root, relative)
         if not path.is_file():
             failures.append("missing protected file: " + relative)
-        elif digest(path.read_bytes()) != expected:
-            current_digest = digest(path.read_bytes())
-            update = REVIEWED_SOURCE_UPDATES.get(relative)
-            if update and expected == update[0] and current_digest == update[1]:
-                reviewed.append({"path": relative, "baseline_sha256": update[0], "current_sha256": update[1], "reason": update[2]})
+        else:
+            original_bytes = path.read_bytes()
+            current_digest = digest(original_bytes)
+            if current_digest == expected:
                 continue
-            update = REVIEWED_NATIVE_S2_UPDATES.get(relative)
-            if update and expected in update[0] and current_digest == update[1]:
-                reviewed.append({"path": relative, "baseline_sha256": expected, "current_sha256": update[1], "reason": update[2]})
+            update = reviewed_source_update(relative, expected, current_digest)
+            if update:
+                reviewed.append(update)
                 continue
-            update = REVIEWED_WINDOWS_SEH_UPDATES.get(relative)
-            if update and expected in update[0] and current_digest == update[1]:
-                reviewed.append({"path": relative, "baseline_sha256": expected, "current_sha256": update[1], "reason": update[2]})
-                continue
-            update = REVIEWED_MATH_UPDATES.get(relative)
-            if update and expected == update[0] and current_digest == update[1]:
-                reviewed.append({"path": relative, "baseline_sha256": expected, "current_sha256": update[1],
-                                 "reason": "v0.151.0 Riemann theorem binding, math dispatch and math compute integration"})
-                continue
-            update = REVIEWED_CPU_VULKAN_UPDATES.get(relative)
-            if update and expected == update[0] and current_digest == update[1]:
-                reviewed.append({"path": relative, "baseline_sha256": expected, "current_sha256": update[1],
-                                 "reason": "v0.152.0 CPU kernel and Vulkan hardware compute integration"})
-                continue
-            update = REVIEWED_QUIC_UPDATES.get(relative)
-            if update and expected == update[0] and current_digest == update[1]:
-                reviewed.append({"path": relative, "baseline_sha256": expected, "current_sha256": update[1], "reason": update[2]})
-                continue
-            update = REVIEWED_REALTIME_UPDATES.get(relative)
-            if update and expected in update[0] and current_digest == update[1]:
-                reviewed.append({"path": relative, "baseline_sha256": expected, "current_sha256": update[1], "reason": update[2]})
-                continue
-            update = REVIEWED_SIMD_UPDATES.get(relative)
-            if update and expected in update[0] and current_digest == update[1]:
-                reviewed.append({"path": relative, "baseline_sha256": expected, "current_sha256": update[1], "reason": update[2]})
-                continue
-            update = REVIEWED_ARRAY_UPDATES.get(relative)
-            if update and expected in update[0] and current_digest == update[1]:
-                reviewed.append({"path": relative, "baseline_sha256": expected, "current_sha256": update[1], "reason": update[2]})
-                continue
-            normalized = path.read_bytes()
+            normalized = original_bytes
             if relative == "crates/dlm_core/src/native/emit.rs":
                 bridge = b'    if m.unit.functions.iter().any(|f| f.library.as_deref() == Some("dlm.nodes.v1")) {\n        out.push_str(include_str!("nodes.c"));\n    }\n'
                 extended = b'    if m.unit.functions.iter().any(|f| matches!(f.library.as_deref(),Some("dlm.net.v1" | "dlm.nodes.v1"))) {\n'
                 original = b'    if m.unit.functions.iter().any(|f| f.library.as_deref() == Some("dlm.net.v1")) {\n'
                 if normalized.count(bridge) == 1 and normalized.count(extended) == 1:
                     normalized = normalized.replace(bridge, b"", 1).replace(extended, original, 1)
-            candidates = [path.read_bytes(), normalized]
+            candidates = [original_bytes, normalized]
             if relative == "crates/dlm_core/src/native/emit.rs":
                 prefix = b'    if m.unit.functions.iter().any(|f| f.library.as_deref() == Some("dlm.edge.v1")) {\n        out.push_str(include_str!("edge_headers.h"));\n    }\n'
                 suffix = b'    if m.unit.functions.iter().any(|f| f.library.as_deref() == Some("dlm.edge.v1")) {\n        if !m.unit.functions.iter().any(|f| matches!(f.library.as_deref(),Some("dlm.net.v1" | "dlm.nodes.v1"))) { out.push_str(include_str!("network.c")); }\n        if !m.unit.functions.iter().any(|f| f.library.as_deref() == Some("dlm.nodes.v1")) { out.push_str(include_str!("nodes.c")); }\n        out.push_str(include_str!("adaptive.c"));\n        out.push_str(include_str!("tun.c"));\n    }\n'

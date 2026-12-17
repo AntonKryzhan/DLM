@@ -60,6 +60,53 @@ fn main()->Unit{let result:Buffer<U64>=block_on(output());assert(result[0]==U64(
     );
 }
 #[test]
+fn async_receive_or_drains_queue_and_returns_owned_fallback_on_close() {
+    both(
+        r#"
+fn closed() -> Receiver<Buffer<U64>> {
+    let tx: Sender<Buffer<U64>> = channel<Buffer<U64>>(1);
+    return channel_receiver(&tx);
+}
+async fn publish(tx: Sender<Buffer<U64>>) -> Unit {
+    await yield_now();
+    let mut value: Buffer<U64> = buffer<U64>(1);
+    value[0] = U64(42);
+    assert(await send_async(move tx,move value));
+}
+async fn main() -> Unit {
+    let mut fallback: Buffer<U64> = buffer<U64>(1);
+    fallback[0] = U64(17);
+    let direct: Buffer<U64> = await receive_async_or(closed(),move fallback);
+    assert(direct[0] == U64(17));
+    let tx: Sender<Buffer<U64>> = channel<Buffer<U64>>(1);
+    let rx: Receiver<Buffer<U64>> = channel_receiver(&tx);
+    let producer: Task<Unit> = spawn_child(publish(move tx));
+    let received: Buffer<U64> = await receive_async_or(receiver_clone(&rx),buffer<U64>(0));
+    assert(len(&received) == USize(1) && received[0] == U64(42));
+    await move producer;
+    let exhausted: Buffer<U64> = await receive_async_or(move rx,buffer<U64>(3));
+    assert(len(&exhausted) == USize(3));
+    let tx2: Sender<Buffer<U64>> = channel<Buffer<U64>>(1);
+    let rx2: Receiver<Buffer<U64>> = channel_receiver(&tx2);
+    let winner: Buffer<U64> = await select(receive_async_or(move rx2,buffer<U64>(16)),receive_async_or(closed(),buffer<U64>(2)));
+    assert(len(&winner) == USize(2));
+    assert(!sender_connected(&tx2));
+    print("async receive fallback OK");
+}
+"#,
+        "async receive fallback OK",
+    );
+    reject(
+        "async fn main()->Unit{let tx:Sender<U64>=channel<U64>(1);let x:U64=await receive_async_or(move tx,U64(0));}",
+        "owned endpoint",
+    );
+    reject(
+        "async fn main()->Unit{let tx:Sender<U64>=channel<U64>(1);let rx:Receiver<U64>=channel_receiver(&tx);let x:U64=await receive_async_or(move rx,true);}",
+        "expected",
+    );
+}
+
+#[test]
 fn async_main_awaits_child_tasks_on_one_worker() {
     both(
         r#"
@@ -266,7 +313,9 @@ async fn slow()->Buffer<U64>{let bytes:Buffer<U64>=buffer<U64>(64);await sleep(6
 async fn fast()->Buffer<U64>{await yield_now();return buffer<U64>(4);}
 fn mutate(value:&mut Buffer<U64>)->U64 guarantees(ThreadSafe){resize(value,128);let local:Buffer<U64>=buffer<U64>(32);assert(false);return 1;}
 fn change(lock:Mutex<Buffer<U64>>)->U64 guarantees(ThreadSafe){return mutex_with(&lock,mutate);}
-export fn exercise()->U64{let result:Buffer<U64>=block_on(select(slow(),fast()));assert(len(&result)==USize(4));let lock:Mutex<Buffer<U64>>=mutex<Buffer<U64>>(buffer<U64>(8));let pool:Executor=executor(1,8);let task:Task<U64>=spawn(&pool,change,mutex_clone(&lock));assert(task_wait(&task,U32(4294967295))==U32(4));assert(lock_poisoned(&lock));return 42;}
+fn empty_channel()->Receiver<Buffer<U64>>{let tx:Sender<Buffer<U64>>=channel<Buffer<U64>>(1);return channel_receiver(&tx);}
+async fn fallback_exercise()->U64{let rx:Receiver<Buffer<U64>>=empty_channel();let value:Buffer<U64>=await receive_async_or(move rx,buffer<U64>(9));assert(len(&value)==USize(9));let tx:Sender<Buffer<U64>>=channel<Buffer<U64>>(1);let pending:Receiver<Buffer<U64>>=channel_receiver(&tx);let received:Buffer<U64>=await select(receive_async_or(move pending,buffer<U64>(64)),fast());assert(len(&received)==USize(4));assert(!sender_connected(&tx));return 42;}
+export fn exercise()->U64{assert(block_on(fallback_exercise())==U64(42));let result:Buffer<U64>=block_on(select(slow(),fast()));assert(len(&result)==USize(4));let lock:Mutex<Buffer<U64>>=mutex<Buffer<U64>>(buffer<U64>(8));let pool:Executor=executor(1,8);let task:Task<U64>=spawn(&pool,change,mutex_clone(&lock));assert(task_wait(&task,U32(4294967295))==U32(4));assert(lock_poisoned(&lock));return 42;}
 export fn broken()->U64{let result:Packet=block_on(bad_packet());return result.tag;}
 "#);
     let d = directory();

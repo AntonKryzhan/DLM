@@ -1206,6 +1206,7 @@ impl Emitter<'_> {
             "spawn_child"=>format!("dn_spawn_child({})",a(0)),
             "send_async"=>{let t=args[1].ty();format!("dn_send_future_{}({},{})",key(t),a(0),a(1))},
             "receive_async"=>{let Ty::Receiver(t)=args[0].ty() else{unreachable!()};format!("dn_receive_future_{}({})",key(t),a(0))},
+            "receive_async_or"=>{let Ty::Receiver(t)=args[0].ty() else{unreachable!()};format!("dn_receive_or_future_{}({},{})",key(t),a(0),a(1))},
             "db_native_pool" => format!("dn_db_open({},{}.data,{}.len,{},{})",a(0),a(1),a(1),a(2),a(3)),
             "db_native_pool_clone" => format!("dn_db_clone(*{})",a(0)),
             "db_native_pool_handle" => format!("(void*)((dn_db_handle*)dn_nonnull(*{}))->pool",a(0)),

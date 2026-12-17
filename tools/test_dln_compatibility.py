@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The reviewed Windows fix must not admit any other protected-source change."""
+"""Historical reviews admit exact revisions, not unrelated source changes."""
 import json
 from pathlib import Path
 import tempfile
@@ -15,65 +15,34 @@ class ReviewedSourceTests(unittest.TestCase):
             result = compatibility.check(ROOT, snapshot)
             self.assertEqual(result['status'], 'passed', result['failures'])
             protected = json.loads(snapshot.read_text())['protected_files']
-            reviewed_paths = (set(compatibility.REVIEWED_SOURCE_UPDATES)
-                              | set(compatibility.REVIEWED_NATIVE_S2_UPDATES)
-                              | set(compatibility.REVIEWED_WINDOWS_SEH_UPDATES)
-                              | set(compatibility.REVIEWED_MATH_UPDATES)
-                              | set(compatibility.REVIEWED_CPU_VULKAN_UPDATES)
-                              | set(compatibility.REVIEWED_QUIC_UPDATES)
-                              | set(compatibility.REVIEWED_REALTIME_UPDATES))
+            reviewed_paths = set().union(*(updates for updates, _ in compatibility.REVIEWED_UPDATE_GROUPS))
             expected = set(protected) & reviewed_paths
             self.assertEqual({entry['path'] for entry in result['reviewed_source_updates']}, expected)
 
-    def test_runtime_exception_rejects_mutations_other_paths_and_other_baselines(self):
-        for relative, (old, new, _) in compatibility.REVIEWED_SOURCE_UPDATES.items():
-            if (relative in compatibility.REVIEWED_CPU_VULKAN_UPDATES or relative in compatibility.REVIEWED_QUIC_UPDATES
-                    or relative in compatibility.REVIEWED_REALTIME_UPDATES):
-                continue
-            with self.subTest(path=relative):
-                self.check_reviewed_source(relative, old, new)
+    def test_every_review_rejects_unknown_digests_paths_and_baselines(self):
+        for updates, reason in compatibility.REVIEWED_UPDATE_GROUPS:
+            for relative, update in updates.items():
+                baselines, new = update[:2]
+                if isinstance(baselines, str):
+                    baselines = (baselines,)
+                for old in baselines:
+                    with self.subTest(path=relative, baseline=old, revision=new):
+                        self.assertEqual(compatibility.reviewed_source_update(relative, old, new), {
+                            'path': relative, 'baseline_sha256': old, 'current_sha256': new,
+                            'reason': reason if reason is not None else update[2],
+                        })
+                        self.assertIsNone(compatibility.reviewed_source_update(relative, old, '0' * 64))
+                        self.assertIsNone(compatibility.reviewed_source_update(relative, '0' * 64, new))
+                        self.assertIsNone(compatibility.reviewed_source_update('other.c', old, new))
 
-    def test_native_s2_review_rejects_mutations_and_unknown_baselines(self):
-        for relative, (baselines, new, _) in compatibility.REVIEWED_NATIVE_S2_UPDATES.items():
-            if relative in compatibility.REVIEWED_WINDOWS_SEH_UPDATES or relative in compatibility.REVIEWED_REALTIME_UPDATES:
-                continue
-            for old in baselines:
-                with self.subTest(path=relative, baseline=old):
-                    self.check_reviewed_source(relative, old, new)
-
-    def test_windows_seh_review_rejects_mutations_and_unknown_baselines(self):
-        for relative, (baselines, new, _) in compatibility.REVIEWED_WINDOWS_SEH_UPDATES.items():
-            self.assertEqual(baselines, compatibility.REVIEWED_NATIVE_S2_UPDATES[relative][0])
-            if relative in compatibility.REVIEWED_REALTIME_UPDATES:
-                continue
-            for old in baselines:
-                with self.subTest(path=relative, baseline=old):
-                    self.check_reviewed_source(relative, old, new)
-
-    def test_math_review_rejects_mutations_and_unknown_baselines(self):
-        for relative, (old, new) in compatibility.REVIEWED_MATH_UPDATES.items():
-            if relative in compatibility.REVIEWED_CPU_VULKAN_UPDATES or relative in compatibility.REVIEWED_REALTIME_UPDATES:
-                continue
-            with self.subTest(path=relative):
-                self.check_reviewed_source(relative, old, new)
-
-    def test_cpu_vulkan_review_rejects_mutations_and_unknown_baselines(self):
-        for relative, (old, new) in compatibility.REVIEWED_CPU_VULKAN_UPDATES.items():
-            if relative in compatibility.REVIEWED_REALTIME_UPDATES:
-                continue
-            with self.subTest(path=relative):
-                previous = (compatibility.REVIEWED_SOURCE_UPDATES.get(relative)
-                            or compatibility.REVIEWED_MATH_UPDATES.get(relative))
-                self.assertEqual(old, previous[0])
-                self.check_reviewed_source(relative, old, new)
-
-    def test_quic_review_rejects_mutations_and_unknown_baselines(self):
-        for relative, (old, new, _) in compatibility.REVIEWED_QUIC_UPDATES.items():
-            with self.subTest(path=relative):
-                self.check_reviewed_source(relative, old, new)
-
-    def test_realtime_review_rejects_mutations_and_unknown_baselines(self):
-        for relative, (baselines, new, _) in compatibility.REVIEWED_REALTIME_UPDATES.items():
+    def test_checkout_matches_latest_review_and_rejects_actual_mutations(self):
+        latest = {}
+        for updates, _ in compatibility.REVIEWED_UPDATE_GROUPS:
+            latest.update(updates)
+        for relative, update in latest.items():
+            baselines, new = update[:2]
+            if isinstance(baselines, str):
+                baselines = (baselines,)
             for old in baselines:
                 with self.subTest(path=relative, baseline=old):
                     self.check_reviewed_source(relative, old, new)

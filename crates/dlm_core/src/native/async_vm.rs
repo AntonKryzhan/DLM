@@ -31,7 +31,7 @@ enum State {
         endpoint: Arc<Endpoint>,
         value: Option<Wire>,
     },
-    Receive(Arc<Endpoint>),
+    Receive(Arc<Endpoint>, Option<Wire>),
     Select(Arc<Future>, Arc<Future>),
     Ready(Option<Wire>),
     Failed(String),
@@ -117,9 +117,9 @@ impl Future {
             }),
         })
     }
-    pub(super) fn receive(endpoint: Arc<Endpoint>) -> Arc<Self> {
+    pub(super) fn receive(endpoint: Arc<Endpoint>, fallback: Option<Wire>) -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(State::Receive(endpoint)),
+            state: Mutex::new(State::Receive(endpoint, fallback)),
         })
     }
     pub(super) fn select(left: Arc<Future>, right: Arc<Future>) -> Arc<Self> {
@@ -192,9 +192,13 @@ impl Future {
                     Some(sent) => (State::Ready(Some(Wire::Bool(sent))), true),
                     None => (State::Send { endpoint, value }, false),
                 },
-                State::Receive(endpoint) => match endpoint.poll_receive(&ctx.wake)? {
-                    Some(value) => (State::Ready(Some(value)), true),
-                    None => (State::Receive(endpoint), false),
+                State::Receive(endpoint, fallback) => match endpoint.poll_receive(&ctx.wake) {
+                    Ok(Some(value)) => (State::Ready(Some(value)), true),
+                    Ok(None) => (State::Receive(endpoint, fallback), false),
+                    Err(error) => match fallback {
+                        Some(value) => (State::Ready(Some(value)), true),
+                        None => return Err(error),
+                    },
                 },
                 State::Select(left, right) => {
                     if left.poll(ctx)? {

@@ -437,7 +437,7 @@ native {
             let exchange: HttpExchange = await receive_async(receiver_clone(&inbox));
             let result: Bool = await select(
                 route(move exchange.request,move exchange.input,move exchange.output,db_pool_clone(&pool),sender_clone(&stop)),
-                receive_async(move exchange.completion));
+                receive_async_or(move exchange.completion,true));
         }
     }
     fn main() -> Unit {
@@ -468,6 +468,10 @@ native {
         assert(stopped);
         let drained: NetIo = http_dispatch_shutdown(&mut server,&mut dispatcher,1000);
         assert(drained.status == 0 && drained.count == 0);
+        assert(task_cancel(&worker1));
+        assert(task_cancel(&worker2));
+        assert(task_wait(&worker1,1000) == U32(3));
+        assert(task_wait(&worker2,1000) == U32(3));
         print("HTTP integration OK");
     }
 }
@@ -518,7 +522,6 @@ impl Server {
             );
             thread::sleep(Duration::from_millis(10));
         };
-        assert!(status.success());
         let mut output = String::new();
         self.0
             .stdout
@@ -526,6 +529,17 @@ impl Server {
             .unwrap()
             .read_to_string(&mut output)
             .unwrap();
+        let mut errors = String::new();
+        self.0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut errors)
+            .unwrap();
+        assert!(
+            status.success(),
+            "HTTP server exited with {status}: stdout={output:?}, stderr={errors:?}"
+        );
         assert_eq!(output.trim(), "HTTP integration OK");
     }
 }
@@ -559,7 +573,7 @@ fn server(directory: &Path, tls: bool, postgres: Option<&str>) -> (Server, Socke
     drop(reservation);
     let child = Command::new(executable)
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     (Server(child), address)

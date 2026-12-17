@@ -1799,12 +1799,12 @@ impl Check<'_> {
                 let Ty::Future(t)=self.expr(&mut args[0],None,env)? else{return Err(error(l,"spawn_child expects an owned Future<T>"));};
                 self.move_value(&args[0],env)?;self.effect.alloc=true;self.effect.fail=true;Ok(Ty::Task(t))
             }
-            "send_async" | "receive_async" => {
-                arity(if n=="send_async" {2}else{1})?;
+            "send_async" | "receive_async" | "receive_async_or" => {
+                arity(if n=="receive_async" {1}else{2})?;
                 let t=self.expr(&mut args[0],None,env)?;
-                let (inner,result)=match (&t,n){(Ty::Sender(t),"send_async")=>(t.clone(),Ty::Bool),(Ty::Receiver(t),"receive_async")=>(t.clone(),(**t).clone()),_=>return Err(error(l,"async channel operation requires an owned endpoint"))};
+                let (inner,result)=match (&t,n){(Ty::Sender(t),"send_async")=>(t.clone(),Ty::Bool),(Ty::Receiver(t),"receive_async" | "receive_async_or")=>(t.clone(),(**t).clone()),_=>return Err(error(l,"async channel operation requires an owned endpoint"))};
                 self.move_value(&args[0],env)?;
-                if n=="send_async"{self.expect(&mut args[1],&inner,env)?;self.move_value(&args[1],env)?;}
+                if n!="receive_async"{self.expect(&mut args[1],&inner,env)?;self.move_value(&args[1],env)?;}
                 self.effect.alloc=true;self.effect.fail=true;Ok(Ty::Future(Box::new(result)))
             }
             "db_native_pool" => {
@@ -3175,7 +3175,7 @@ pub(super) fn contextual_builtin(n: &str) -> bool {
         "abi_fingerprint" | "cast_exact" | "parallel_for" | "parallel_map" | "log2" | "atan2" | "fmod" | "ldexp"
         | "mutex" | "rwlock" | "mutex_clone" | "rwlock_clone" | "mutex_with" | "rw_read" | "rw_write"
         | "lock_poisoned" | "lock_clear_poison" | "sleep" | "yield_now" | "select" | "block_on"
-        | "spawn_child" | "spawn_blocking" | "send_async" | "receive_async" | "executor" | "spawn"
+        | "spawn_child" | "spawn_blocking" | "send_async" | "receive_async" | "receive_async_or" | "executor" | "spawn"
         | "join" | "task_status" | "task_cancel" | "task_wait" | "task_cancelled" | "task_sleep"
         | "sender_connected" | "sender_ready" | "receiver_connected" | "channel" | "channel_receiver" | "sender_clone" | "receiver_clone"
         | "dsp_sum_f64" | "dsp_dot_f64" | "dsp_fir_symmetric_f64" | "dsp_sum_f32" | "dsp_dot_f32" | "dsp_fir_symmetric_f32"

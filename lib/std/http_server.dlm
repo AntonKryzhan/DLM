@@ -153,7 +153,7 @@ native {
     async fn http_read_json(input: Receiver<HttpBody>, limits: JsonLimits) -> JsonDocument {
         let mut parser: JsonParser = json_parser(limits);
         while true {
-            let chunk: HttpBody = await receive_async(receiver_clone(&input));
+            let chunk: HttpBody = await receive_async_or(receiver_clone(&input),HttpBody(buffer<U8>(0),9));
             if chunk.status == 2 { break; }
             if chunk.status != 0 { parser.error = JsonError(5,parser.seen); break; }
             let status: JsonError = json_feed(&mut parser,slice(&chunk.bytes,0,len(&chunk.bytes)));
