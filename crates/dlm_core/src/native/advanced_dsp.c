@@ -95,16 +95,20 @@ __attribute__((target("avx2"))) static size_t dn_lut_f32_avx(float *o,const floa
     size_t i=0;for(;n-i>=8;i+=8){
         __m256 x=_mm256_i32gather_ps(t,_mm256_loadu_si256((const __m256i*)(a+i)),4);
         __m256 y=_mm256_i32gather_ps(t,_mm256_loadu_si256((const __m256i*)(b+i)),4),w=_mm256_loadu_ps(f+i);
-        __m256 z=_mm256_add_ps(x,_mm256_mul_ps(w,_mm256_sub_ps(y,x)));
-        _mm256_storeu_ps(o+i,_mm256_blendv_ps(z,x,_mm256_cmp_ps(w,_mm256_setzero_ps(),_CMP_EQ_OQ)));
+        __m256 m=_mm256_cmp_ps(w,_mm256_setzero_ps(),_CMP_NEQ_OQ);
+        __m256 active_x=_mm256_and_ps(x,m),active_y=_mm256_and_ps(y,m);
+        __m256 z=_mm256_add_ps(active_x,_mm256_mul_ps(w,_mm256_sub_ps(active_y,active_x)));
+        _mm256_storeu_ps(o+i,_mm256_blendv_ps(x,z,m));
     }return i;
 }
 __attribute__((target("avx2"))) static size_t dn_lut_f64_avx(double *o,const double *t,const int32_t *a,const int32_t *b,const double *f,size_t n){
     size_t i=0;for(;n-i>=4;i+=4){
         __m256d x=_mm256_i32gather_pd(t,_mm_loadu_si128((const __m128i*)(a+i)),8);
         __m256d y=_mm256_i32gather_pd(t,_mm_loadu_si128((const __m128i*)(b+i)),8),w=_mm256_loadu_pd(f+i);
-        __m256d z=_mm256_add_pd(x,_mm256_mul_pd(w,_mm256_sub_pd(y,x)));
-        _mm256_storeu_pd(o+i,_mm256_blendv_pd(z,x,_mm256_cmp_pd(w,_mm256_setzero_pd(),_CMP_EQ_OQ)));
+        __m256d m=_mm256_cmp_pd(w,_mm256_setzero_pd(),_CMP_NEQ_OQ);
+        __m256d active_x=_mm256_and_pd(x,m),active_y=_mm256_and_pd(y,m);
+        __m256d z=_mm256_add_pd(active_x,_mm256_mul_pd(w,_mm256_sub_pd(active_y,active_x)));
+        _mm256_storeu_pd(o+i,_mm256_blendv_pd(x,z,m));
     }return i;
 }
 __attribute__((target("avx512f"))) static size_t dn_lut_f32_avx512(float *o,const float *t,const int32_t *a,const int32_t *b,const float *f,size_t n){

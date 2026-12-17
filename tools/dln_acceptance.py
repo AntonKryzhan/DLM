@@ -248,6 +248,19 @@ def acceptance(args):
               'formal_scope': 'finite model certificates only; native and cryptographic proofs pending'}
     path = output / 'report.json'
     path.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+    for step in gate.steps:
+        if step['status'] not in ('FAIL', 'INCOMPLETE'):
+            continue
+        print(f"{step['status']}: {step['name']} (exit={step.get('exit_code', 'n/a')})", flush=True)
+        if step.get('error'):
+            print('  | ' + str(step['error']).replace('\n', '\n  | '), flush=True)
+        log = output / step['log'] if step.get('log') else None
+        if log is not None and log.is_file():
+            with log.open('rb') as stream:
+                stream.seek(max(0, log.stat().st_size - 8192))
+                tail = stream.read().decode('utf-8', errors='replace')
+            for line in tail.splitlines()[-40:]:
+                print('  | ' + line, flush=True)
     print(status + ': ' + str(path), flush=True)
     return 0 if status == 'PASS' else 3 if status == 'INCOMPLETE' else 1
 

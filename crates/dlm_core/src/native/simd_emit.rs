@@ -813,7 +813,9 @@ impl Emitter<'_> {
                     format!("({{{c} r={{0}};{fast}for(size_t i=0;i<{n};i++)r.bits[i/64]|=(uint64_t)({lane})<<(i%64);{}r;}})",simd_end_guards(&fast))
                 } else {
                     let fast = if op == Fma {
-                        format!("if(!DN_SIMD_FUSED)dn_simd_fma_{}(r.data,{a}.data,{}.data,{}.data,{n});else ",if s==Scalar::F32{"f32"}else{"f64"},v[1],v[2])
+                        // Use the existing pointer-ABI FMA kernels on Win64;
+                        // they retain hardware dispatch without builtin loop lowering.
+                        format!("\n#if defined(_WIN32)\n dn_simd_fma_{}(r.data,{a}.data,{}.data,{}.data,{n});\n#else\n if(!DN_SIMD_FUSED)dn_simd_fma_{}(r.data,{a}.data,{}.data,{}.data,{n});else ",if s==Scalar::F32{"f32"}else{"f64"},v[1],v[2],if s==Scalar::F32{"f32"}else{"f64"},v[1],v[2])
                     } else {
                         simd_vector_c(op, s, n, &v)
                     };

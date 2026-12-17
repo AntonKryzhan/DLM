@@ -28,11 +28,22 @@ fn reject(body: &str, why: &str) {
     );
 }
 fn run_c(m: &Mir) -> String {
+    run_c_profile(m, "auto")
+}
+fn run_c_profile(m: &Mir, cpu: &str) -> String {
     let d = dir();
-    let exe = d.join("demo");
-    native::build::build(m, &exe, &Default::default(), false).unwrap();
+    let exe = native::build::build(
+        m,
+        &d.join("demo"),
+        &native::build::Options { cpu: cpu.into(), ..Default::default() },
+        false,
+    ).unwrap();
     let r = Command::new(&exe).output().unwrap();
-    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    assert!(
+        r.status.success(),
+        "CPU {cpu}; status {:?}\nstdout:\n{}\nstderr:\n{}",
+        r.status.code(), String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&r.stderr)
+    );
     let s = String::from_utf8(r.stdout).unwrap().replace("\r\n", "\n");
     std::fs::remove_dir_all(d).unwrap();
     s
@@ -541,32 +552,45 @@ fn main()->Unit{
     let mut a:Array<F32,16>=zero<Array<F32,16>>();let mut b:Array<F32,33>=zero<Array<F32,33>>();
     for i in 0..16 {a[i]=2.0;}
     for i in 0..33 {b[i]=3.0;}
+    print("f32 sum");
     assert(dsp_sum_f32(&a,0,16)==32.0);
+    print("f32 dot");
     assert(dsp_dot_f32(&a,0,&b,0,16)==96.0);
+    print("f32 FIR");
     assert(dsp_fir_symmetric_f32(&a,0,&b,0,15)==186.0);
     let mut d:Array<F64,17>=zero<Array<F64,17>>();
     for i in 0..17 {d[i]=F64(i);}
+    print("f64 sum");
     assert(dsp_sum_f64(&d,0,17)==136.0);
+    print("f64 dot");
     assert(dsp_dot_f64(&d,0,&d,0,17)==1496.0);
+    print("f64 FIR");
     assert(dsp_fir_symmetric_f64(&d,0,&d,0,8)==512.0);
     let x:Simd<F32,16>=simd_splat<Simd<F32,16>>(2.0);
     let y:Simd<F32,16>=simd_splat<Simd<F32,16>>(3.0);
     let z:Simd<F32,16>=simd_fma(x,y,simd_sub(y,x));
     let mut o:Array<F32,16>=zero<Array<F32,16>>();simd_store(&mut o,0,z);
+    print("f32 FMA");
     assert(o[0]==7.0);assert(o[15]==7.0);
     let p:Simd<F64,8>=simd_splat<Simd<F64,8>>(3.25);
     let v:Simd<F64,8>=simd_lut_linear(&d,p);
     let mut q:Array<F64,8>=zero<Array<F64,8>>();simd_store(&mut q,0,v);
+    print("f64 fractional LUT");
     assert(q[0]==3.25);assert(q[7]==3.25);
     let last:Simd<F64,8>=simd_splat<Simd<F64,8>>(16.0);
+    print("f64 final LUT");
     simd_store(&mut q,0,simd_lut_linear(&d,last));assert(q[7]==16.0);
+    print("scalar FMA");
     assert(dsp_fma(F64(2.0),F64(3.0),F64(1.0))==7.0);
     print("advanced SIMD OK");
 }
 "#);
     let mut vm = native::vm::Vm::new(&m);
     vm.run().unwrap();
-    assert_eq!(run_c(&m), "advanced SIMD OK\n");
+    let expected = format!("{}\n", vm.output.join("\n"));
+    for cpu in ["scalar", "sse2", "avx2", "avx512", "auto"] {
+        assert_eq!(run_c_profile(&m, cpu), expected, "{cpu}");
+    }
     reject("fn f(a:&Array<F32,4>)->F64{return dsp_sum_f64(a,0,4);}", "matching dense");
     reject("fn f()->USize{return dsp_fma(USize(1),USize(2),USize(3));}", "F32 or F64");
     let bad = mir(r#"
@@ -578,6 +602,50 @@ fn main()->Unit{
 "#);
     let mut vm = native::vm::Vm::new(&bad);
     assert!(vm.run().is_err());
+}
+
+#[test]
+fn fused_rounding_and_exact_lut_lanes_match_all_cpu_profiles() {
+    let m = mir(r#"
+fn main()->Unit{
+    let a:Simd<F32,16>=simd_splat(from_bits<F32>(U32(1065353217)));
+    let b:Simd<F32,16>=simd_splat(from_bits<F32>(U32(1065353214)));
+    let c:Simd<F32,16>=simd_splat(-1.0);
+    let fused:Simd<F32,16>=simd_fma(a,b,c);
+    print("fused f32");
+    for i in 0..16{assert(bits(simd_extract_lane(fused,i))==U32(2826960896));}
+    let x:Simd<F64,8>=simd_splat(from_bits<F64>(U64(4607182418800017409)));
+    let y:Simd<F64,8>=simd_splat(from_bits<F64>(U64(4607182418800017406)));
+    let z:Simd<F64,8>=simd_splat(-1.0);
+    let fused64:Simd<F64,8>=simd_fma(x,y,z);
+    print("fused f64");
+    for i in 0..8{assert(bits(simd_extract_lane(fused64,i))==U64(13362180094408261632));}
+    let table:Array<F64,4>=array(-0.0,infinity<F64>(),4.0,8.0);
+    let positions:Array<F64,8>=array(0.0,1.0,2.0,3.0,2.5,0.0,1.0,3.0);
+    let output:Simd<F64,8>=simd_lut_linear(&table,simd_load<Simd<F64,8>>(&positions,0));
+    print("mixed f64 LUT");
+    assert(sign_bit(simd_extract_lane(output,0)));
+    assert(simd_extract_lane(output,1)==infinity<F64>());
+    assert(simd_extract_lane(output,2)==4.0 && simd_extract_lane(output,3)==8.0);
+    assert(simd_extract_lane(output,4)==6.0 && sign_bit(simd_extract_lane(output,5)));
+    assert(simd_extract_lane(output,6)==infinity<F64>() && simd_extract_lane(output,7)==8.0);
+    let table32:Array<F32,4>=array(-0.0,infinity<F32>(),4.0,8.0);
+    let positions32:Array<F32,8>=array(0.0,1.0,2.0,3.0,2.5,0.0,1.0,3.0);
+    let output32:Simd<F32,8>=simd_lut_linear(&table32,simd_load<Simd<F32,8>>(&positions32,0));
+    print("mixed f32 LUT");
+    assert(sign_bit(simd_extract_lane(output32,0)));
+    assert(simd_extract_lane(output32,1)==infinity<F32>());
+    assert(simd_extract_lane(output32,2)==4.0 && simd_extract_lane(output32,3)==8.0);
+    assert(simd_extract_lane(output32,4)==6.0 && sign_bit(simd_extract_lane(output32,5)));
+    assert(simd_extract_lane(output32,6)==infinity<F32>() && simd_extract_lane(output32,7)==8.0);
+}
+"#);
+    let mut vm = native::vm::Vm::new(&m);
+    vm.run().unwrap();
+    let expected = format!("{}\n", vm.output.join("\n"));
+    for cpu in ["scalar", "sse2", "avx2", "avx512", "auto"] {
+        assert_eq!(run_c_profile(&m, cpu), expected, "{cpu}");
+    }
 }
 
 #[test]

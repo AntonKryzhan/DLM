@@ -16,10 +16,27 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: dlm_test
+          POSTGRES_PASSWORD: dlm_ci
+          POSTGRES_DB: dlm_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U dlm_test -d dlm_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      DLM_TEST_POSTGRES_DSN: postgresql://dlm_test:dlm_ci@127.0.0.1:5432/dlm_test
+      DLM_TEST_HTTP_TLS: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get update && sudo apt-get install -y libgnutls28-dev nettle-dev libcurl4-openssl-dev
+      - run: sudo apt-get update && sudo apt-get install -y libgnutls28-dev nettle-dev libcurl4-openssl-dev libsqlite3-0 libpq5 openssl
       - run: cargo test --workspace --locked --no-fail-fast
       - run: cargo build --workspace --release --locked
       - run: python3 tools/package_release.py --build-dir target/release
@@ -39,8 +56,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: python3 -m venv /tmp/dln-ci-python && /tmp/dln-ci-python/bin/python -m pip install aioquic==1.8.0 websockets==16.0
-      - run: /tmp/dln-ci-python/bin/python tools/dln_acceptance.py --profile debug --skip-rust --sanitizers --leak-sanitizer --soak-seconds 60
-      - run: /tmp/dln-ci-python/bin/python tools/dln_experiment_acceptance.py --profile debug --skip-build --sanitizers
+      - id: dln_gate
+        run: /tmp/dln-ci-python/bin/python tools/dln_acceptance.py --profile debug --skip-rust --sanitizers --leak-sanitizer --soak-seconds 60
+      - name: Check DLN experiment independently
+        if: ${{ !cancelled() && (steps.dln_gate.outcome == 'success' || steps.dln_gate.outcome == 'failure') }}
+        run: /tmp/dln-ci-python/bin/python tools/dln_experiment_acceptance.py --profile debug --skip-build --sanitizers
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -67,6 +87,8 @@ jobs:
             mingw-w64-ucrt-x86_64-gnutls
             mingw-w64-ucrt-x86_64-nettle
             mingw-w64-ucrt-x86_64-curl
+            mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-openssl
       - name: Check Windows runtime regressions first
         shell: pwsh
         run: |
@@ -75,7 +97,7 @@ jobs:
           $env:DLM_LIBGNUTLS = "${{ runner.temp }}\msys64\ucrt64\bin\libgnutls-30.dll"
           $env:DLM_LIBHOGWEED = (Get-ChildItem "${{ runner.temp }}\msys64\ucrt64\bin\libhogweed-*.dll" | Sort-Object Name -Descending | Select-Object -First 1).FullName
           $env:DLM_LIBCURL = "${{ runner.temp }}\msys64\ucrt64\bin\libcurl-4.dll"
-          ./tools/build_windows.ps1 -TestOnly -TestTargets @('apps', 'os_records', 'audit_project')
+          ./tools/build_windows.ps1 -TestOnly -TestTargets @('apps', 'os_records', 'audit_project', 'native_foundation', 'native_simd')
       - name: Build native Windows executables
         shell: pwsh
         run: |
@@ -98,9 +120,28 @@ jobs:
           $env:DLM_LIBGNUTLS = "${{ runner.temp }}\msys64\ucrt64\bin\libgnutls-30.dll"
           $env:DLM_LIBHOGWEED = (Get-ChildItem "${{ runner.temp }}\msys64\ucrt64\bin\libhogweed-*.dll" | Sort-Object Name -Descending | Select-Object -First 1).FullName
           $env:DLM_LIBCURL = "${{ runner.temp }}\msys64\ucrt64\bin\libcurl-4.dll"
+          $env:DLM_LIBSQLITE = "${{ runner.temp }}\msys64\ucrt64\bin\libsqlite3-0.dll"
+          if (-not (Test-Path $env:DLM_LIBSQLITE)) { throw "SQLite DLL is missing" }
+          $env:DLM_TEST_HTTP_TLS = "1"
+          Get-Command openssl -ErrorAction Stop | Out-Null
           ./tools/build_windows.ps1 -TestOnly
       - uses: actions/upload-artifact@v4
         with:
           name: DLM-windows-x86_64
           path: dist/*.zip
+          if-no-files-found: error
+  sprint_patch:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/dlm-sprint/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Package changed source files
+        run: python3 tools/package_patch.py --base "$(git merge-base origin/main HEAD)" --output DLM_sprint_patch.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DLM_sprint_patch
+          path: DLM_sprint_patch.zip
           if-no-files-found: error
