@@ -103,8 +103,16 @@ impl Scalar {
     }
 }
 
+fn literal_digits(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.as_bytes().contains(&b'_') {
+        text.replace('_', "").into()
+    } else {
+        text.into()
+    }
+}
+
 fn integer_literal(text: &str) -> Option<u128> {
-    let text = text.replace('_', "");
+    let text = literal_digits(text);
     if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
         u128::from_str_radix(hex, 16).ok()
     } else {
@@ -113,7 +121,7 @@ fn integer_literal(text: &str) -> Option<u128> {
 }
 
 fn float_literal(text: &str, scalar: Scalar) -> Option<f64> {
-    let text = text.replace('_', "");
+    let text = literal_digits(text);
     if text.starts_with("0x") || text.starts_with("0X") {
         let n = u64::try_from(integer_literal(&text)?).ok()?;
         Some(if scalar == Scalar::F32 {

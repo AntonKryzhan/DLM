@@ -430,17 +430,16 @@ impl<'a> Vm<'a> {
         match &e.op {
             Op::Await(_) => unreachable!("await is lowered to a suspension graph"),
             Op::Number(n) => {
-                let n = n.replace('_', "");
                 let s = e.ty().scalar().unwrap();
                 if s.float() {
-                    let x = float_literal(&n, s).ok_or("invalid floating literal")?;
+                    let x = float_literal(n, s).ok_or("invalid floating literal")?;
                     Ok(if s == Scalar::F32 {
                         Value::F32((x as f32).to_bits())
                     } else {
                         Value::F(x)
                     })
                 } else {
-                    let n = integer_literal(&n).ok_or("invalid machine literal")? as u64;
+                    let n = integer_literal(n).ok_or("invalid machine literal")? as u64;
                     Ok(if s.signed() {
                         Value::I(n as i64)
                     } else {

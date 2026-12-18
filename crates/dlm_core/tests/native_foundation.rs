@@ -110,6 +110,10 @@ fn main()->Unit{
  assert(0xFE+1==USize(255));
  let min:I64=-9_223_372_036_854_775_808;
  let hexmin:I64=-0x8000000000000000;assert(min==hexmin);
+ let separated:U64=18_446_744_073_709_551_615;
+ assert(separated==U64(0xFFFF_FFFF_FFFF_FFFF));
+ let decimal:F64=1_2.2_5;assert(decimal==F64(12.25));
+ let hexfloat:F32=0x1_0;assert(hexfloat==F32(16.0));
  assert(is_nan(nan<F32>()));assert(sign_bit(F64(-0.0)));
  print("rounding OK");
 }

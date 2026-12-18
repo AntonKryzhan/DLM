@@ -882,7 +882,7 @@ impl Emitter<'_> {
         match &e.op {
             Op::Await(_) => unreachable!("await is lowered to a suspension graph"),
             Op::Number(n) => {
-                let v = n.replace('_', "");
+                let v = literal_digits(n);
                 if e.ty().scalar().unwrap().float() {
                     if v.starts_with("0x") || v.starts_with("0X") {
                         return format!("(({c})({v}ULL))");

@@ -433,6 +433,26 @@ REVIEWED_SYNC_CFG_UPDATES = {
 }
 
 
+REVIEWED_LITERAL_UPDATES = {
+    "crates/dlm_core/src/native/mod.rs": (
+        REVIEWED_ASYNC_CFG_UPDATES["crates/dlm_core/src/native/mod.rs"][0],
+        "64ad5f67779cac34aedb620ed5c32ace7306d60b40761f01588cc3207be10dc7",
+    ),
+    "crates/dlm_core/src/native/check.rs": (
+        REVIEWED_SYNC_CFG_UPDATES["crates/dlm_core/src/native/check.rs"][0],
+        "035dd52e010b4d1bc8bac0487822ef77546f4a99059bc162577efa8ae0ded898",
+    ),
+    "crates/dlm_core/src/native/emit.rs": (
+        REVIEWED_SYNC_CFG_UPDATES["crates/dlm_core/src/native/emit.rs"][0],
+        "db7fbe8533f32525503540772c960c0930fe1d2f9bad9753f972742a2c452c55",
+    ),
+    "crates/dlm_core/src/native/vm.rs": (
+        REVIEWED_SYNC_CFG_UPDATES["crates/dlm_core/src/native/vm.rs"][0],
+        "c464c887d3a80c70ceed812a1557749367cc31f514a8a3e2ee168d20d6b45496",
+    ),
+}
+
+
 # The ordering is deliberate: historical reasons remain stable, including
 # entries whose successor is also explicitly reviewed.
 REVIEWED_UPDATE_GROUPS = (
@@ -450,6 +470,7 @@ REVIEWED_UPDATE_GROUPS = (
     (REVIEWED_ASYNC_CFG_UPDATES, None),
     (REVIEWED_RESOLVED_GENERICS_UPDATES, None),
     (REVIEWED_SYNC_CFG_UPDATES, None),
+    (REVIEWED_LITERAL_UPDATES, "Borrow native numeric literals without separators and share separator handling across checking, emission and execution."),
 )
 
 

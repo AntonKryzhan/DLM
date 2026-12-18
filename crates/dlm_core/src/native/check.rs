@@ -1145,9 +1145,8 @@ impl<'a> Check<'a> {
                     },
                 );
                 let s = t.scalar().unwrap();
-                let text = n.replace('_', "");
                 if s.float() {
-                    let f = float_literal(&text, s)
+                    let f = float_literal(n, s)
                         .ok_or_else(|| error(l, "invalid floating literal"))?;
                     if !f.is_finite() {
                         return Err(error(
@@ -1156,7 +1155,7 @@ impl<'a> Check<'a> {
                         ));
                     }
                 } else {
-                    let v = integer_literal(&text)
+                    let v = integer_literal(n)
                         .ok_or_else(|| error(l, "invalid integer literal"))?;
                     let max = if s.signed() {
                         (1u128 << (s.bits() - 1)) - 1
