@@ -5,7 +5,7 @@ use std::fmt::Write;
 impl Node {
     pub(in crate::native) fn line(&self, f: &Function) -> usize {
         match self {
-            Node::Eval(_, e) | Node::Set(e, _) | Node::Branch(e, ..) | Node::Return(e) => e.line,
+            Node::Eval(_, e) | Node::Discard(e) | Node::Set(e, _) | Node::Branch(e, ..) | Node::Return(e) => e.line,
             Node::Await { line, .. } | Node::ReturnUnit(line) => *line,
             Node::Drop(_) | Node::Jump(_) => f.line,
         }
@@ -101,17 +101,78 @@ impl Verifier<'_> {
                     }
                 }
             }
-            Op::Unary(_, a) | Op::Borrow(a, _) | Op::Field(a, _) => {
-                self.expr(a, live)?;
+            Op::Borrow(a, mutable) => {
+                let src = self.expr(a, live)?;
+                if !matches!(ty, Ty::Ref(t, m) if m == mutable && t.as_ref() == src) {
+                    return Err("borrow type mismatch");
+                }
             }
-            Op::Binary(_, a, b) | Op::Index(a, b) | Op::IndexProven(a, b) => {
-                self.expr(a, live)?;
-                self.expr(b, live)?;
+            Op::Unary(op, a) => {
+                let src = self.expr(a, live)?;
+                let valid = match op.as_str() {
+                    "*" => matches!(src, Ty::Ref(t, _) | Ty::Boxed(t) | Ty::Ptr(t)
+                        | Ty::NonNull(t) | Ty::BorrowedPtr(t) if t.as_ref() == ty),
+                    "!" => src == &Ty::Bool && src == ty,
+                    "-" | "~" => src.scalar().is_some() && src == ty,
+                    _ => false,
+                };
+                if !valid {
+                    return Err("unary operand type mismatch");
+                }
+            }
+            Op::Field(a, name) => {
+                let src = self.expr(a, live)?;
+                let base = match src {
+                    Ty::Ref(t, _) | Ty::Boxed(t) => t.as_ref(),
+                    _ => src,
+                };
+                let valid = match base {
+                    Ty::Split(t) => matches!(name.as_str(), "left" | "right")
+                        && matches!(ty, Ty::Slice(q, true) if q == t),
+                    Ty::Record(n) => self.symbols.record_id(n).is_some_and(|id| {
+                        self.unit.records[id].fields.iter().any(|(n, t)| n == name && t == ty)
+                    }),
+                    _ => false,
+                };
+                if !valid {
+                    return Err("field type mismatch");
+                }
+            }
+            Op::Index(a, b) | Op::IndexProven(a, b) => {
+                let src = self.expr(a, live)?;
+                let base = if let Ty::Ref(t, _) = src { t.as_ref() } else { src };
+                if self.expr(b, live)? != &Ty::Scalar(Scalar::USize)
+                    || !matches!(base, Ty::Array(t, _) | Ty::Buffer(t) | Ty::Slice(t, _)
+                        | Ty::ForeignBuffer(t) if t.as_ref() == ty)
+                {
+                    return Err("index type mismatch");
+                }
+            }
+            Op::Binary(op, a, b) => {
+                let left = self.expr(a, live)?;
+                let right = self.expr(b, live)?;
+                let valid = match op.as_str() {
+                    "&&" | "||" => left == &Ty::Bool && ty == left,
+                    "==" | "!=" | "<" | ">" | "<=" | ">=" => ty == &Ty::Bool,
+                    "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" =>
+                        left.scalar().is_some() && ty == left,
+                    _ => false,
+                };
+                if !valid || left != right {
+                    return Err("binary operand type mismatch");
+                }
             }
             Op::Invoke(callee, args) => {
-                self.expr(callee, live)?;
-                for a in args {
-                    self.expr(a, live)?;
+                let Ty::FnPtr(params, ret) = self.expr(callee, live)? else {
+                    return Err("indirect call requires FnPtr");
+                };
+                if params.len() != args.len() || ret.as_ref() != ty {
+                    return Err("indirect call signature mismatch");
+                }
+                for (a, want) in args.iter().zip(params) {
+                    if !check::compatible(self.expr(a, live)?, want) {
+                        return Err("indirect call argument mismatch");
+                    }
                 }
             }
             Op::Call(name, _, args) => {
@@ -168,6 +229,8 @@ impl Verifier<'_> {
                 }
             }
             Op::Bool(_) if *ty != Ty::Bool => return Err("invalid boolean type"),
+            Op::Number(_) if ty.scalar().is_none() => return Err("invalid numeric type"),
+            Op::Text(_) if *ty != Ty::Str => return Err("invalid text type"),
             Op::Number(_) | Op::Text(_) | Op::Bool(_) => {}
         }
         Ok(ty)
@@ -180,6 +243,11 @@ impl Verifier<'_> {
                     return Err("store type mismatch");
                 }
                 live.set(*id);
+            }
+            Node::Discard(e) => {
+                if check::owned(self.expr(e, live)?, &self.unit.records) {
+                    return Err("discarded owning result");
+                }
             }
             Node::Set(dst, src) => {
                 let got = self.expr(src, live)?;
@@ -211,6 +279,9 @@ impl Verifier<'_> {
             }
             Node::Jump(_) => {}
             Node::Await { input, output, .. } => {
+                if !self.function.async_ {
+                    return Err("await in synchronous graph");
+                }
                 let (Ty::Task(result) | Ty::Future(result)) = self.slot(*input)? else {
                     return Err("await requires Task or Future");
                 };
@@ -238,6 +309,46 @@ impl Verifier<'_> {
     }
 }
 
+impl Region {
+    fn compact(body: &mut Vec<Self>, nodes: &[Node], reachable: &[bool], remap: &[usize]) {
+        body.retain_mut(|region| {
+            let pc = match region {
+                Self::Block(body) => {
+                    Self::compact(body, nodes, reachable, remap);
+                    return !body.is_empty();
+                }
+                Self::Let(pc, _) | Self::Step(pc) | Self::If(pc, ..) | Self::While(pc, _)
+                | Self::For(pc, _) | Self::Transfer(pc, _) => pc,
+            };
+            if !reachable[*pc] {
+                return false;
+            }
+            let node = &nodes[*pc];
+            *pc = remap[*pc];
+            match region {
+                Self::If(_, a, b) => {
+                    if let Node::Branch(Expr { op: Op::Bool(value), .. }, ..) = node {
+                        let taken = if *value { a } else { b };
+                        Self::compact(taken, nodes, reachable, remap);
+                        *region = Self::Block(std::mem::take(taken));
+                    } else {
+                        Self::compact(a, nodes, reachable, remap);
+                        Self::compact(b, nodes, reachable, remap);
+                    }
+                }
+                Self::While(_, body) | Self::For(_, body) => {
+                    if matches!(node, Node::Branch(Expr { op: Op::Bool(false), .. }, ..)) {
+                        return false;
+                    }
+                    Self::compact(body, nodes, reachable, remap);
+                }
+                _ => {}
+            }
+            true
+        });
+    }
+}
+
 impl Graph {
     fn verify(
         &self,
@@ -247,7 +358,8 @@ impl Graph {
     ) -> Result<Vec<bool>, Diagnostic> {
         let fail = |pc: usize, reason: &str| {
             let line = self.nodes.get(pc).map_or(f.line, |n| n.line(f));
-            error(line, format!("async CFG {} pc {pc}: {reason}", f.name)).in_source(&f.source)
+            let mode = if f.async_ { "async" } else { "sync" };
+            error(line, format!("{mode} CFG {} pc {pc}: {reason}", f.name)).in_source(&f.source)
         };
         if self.nodes.is_empty() || self.parameters.len() != f.params.len() {
             return Err(fail(0, "missing entry or parameter count mismatch"));
@@ -312,6 +424,68 @@ impl Graph {
         Ok(reachable)
     }
 
+    // Region references are compacted together with their instructions. Check
+    // them before the backend relies on a lexical scope or a counted-loop pair.
+    fn verify_regions(&self, body: &[Region], depth: usize) -> Result<(), usize> {
+        for region in body {
+            let bad = match region {
+                Region::Let(pc, _) => {
+                    if matches!(self.nodes.get(*pc), Some(Node::Eval(..))) { continue; }
+                    *pc
+                }
+                Region::Step(pc) => {
+                    if matches!(self.nodes.get(*pc), Some(Node::Set(..) | Node::Discard(_)
+                        | Node::Return(_) | Node::ReturnUnit(_))) { continue; }
+                    *pc
+                }
+                Region::Block(body) => {
+                    self.verify_regions(body, depth)?;
+                    continue;
+                }
+                Region::If(pc, a, b) => {
+                    if matches!(self.nodes.get(*pc), Some(Node::Branch(..))) {
+                        self.verify_regions(a, depth)?;
+                        self.verify_regions(b, depth)?;
+                        continue;
+                    }
+                    *pc
+                }
+                Region::While(pc, body) => {
+                    if matches!(self.nodes.get(*pc), Some(Node::Branch(..) | Node::Jump(_))) {
+                        self.verify_regions(body, depth + 1)?;
+                        continue;
+                    }
+                    *pc
+                }
+                Region::For(pc, body) => {
+                    if let Some([Node::Eval(i, _), Node::Eval(end, _), Node::Branch(c, ..), ..])
+                        = self.nodes.get(*pc..)
+                    {
+                        let index = &self.slots[*i];
+                        let limit = &self.slots[*end];
+                        if index.ty == Ty::Scalar(Scalar::USize) && index.ty == limit.ty
+                            && matches!(&c.op, Op::Binary(op, a, b) if op == "<"
+                                && matches!(&a.op, Op::Name(n) if n == &index.name)
+                                && matches!(&b.op, Op::Name(n) if n == &limit.name))
+                        {
+                            self.verify_regions(body, depth + 1)?;
+                            continue;
+                        }
+                    }
+                    *pc
+                }
+                Region::Transfer(pc, _) => {
+                    if depth != 0 && matches!(self.nodes.get(*pc), Some(Node::Jump(_))) {
+                        continue;
+                    }
+                    *pc
+                }
+            };
+            return Err(bad);
+        }
+        Ok(())
+    }
+
     pub(super) fn optimize(
         &mut self,
         f: &Function,
@@ -327,6 +501,7 @@ impl Graph {
                 len += 1;
             }
         }
+        Region::compact(&mut self.regions, &self.nodes, &reachable, &remap);
         let mut compact = Vec::with_capacity(len);
         for (pc, node) in self.nodes.drain(..).enumerate() {
             if !reachable[pc] {
@@ -343,14 +518,18 @@ impl Graph {
         }
         self.nodes = compact;
         self.verify(f, unit, symbols)?;
-        Ok(())
+        self.verify_regions(&self.regions, 0).map_err(|pc| {
+            let line = self.nodes.get(pc).map_or(f.line, |n| n.line(f));
+            error(line, format!("sync CFG {} pc {pc}: invalid structured region", f.name))
+                .in_source(&f.source)
+        })
     }
 
     pub(in crate::native) fn render(&self, out: &mut String, f: &Function) {
         writeln!(
             out,
-            "    async CFG {} params {:?}",
-            f.source.id, self.parameters
+            "    {} CFG {} params {:?}",
+            if f.async_ { "async" } else { "sync" }, f.source.id, self.parameters
         )
         .unwrap();
         for slot in &self.slots {
@@ -360,6 +539,7 @@ impl Graph {
             write!(out, "      pc {pc} L{} ", node.line(f)).unwrap();
             match node {
                 Node::Eval(i, e) => writeln!(out, "eval slot_{i}: {}", e.ty().name()),
+                Node::Discard(e) => writeln!(out, "discard {}", e.ty().name()),
                 Node::Set(dst, _) => writeln!(out, "set {}", dst.ty().name()),
                 Node::Drop(ids) => writeln!(out, "drop {ids:?}"),
                 Node::Branch(_, yes, no) => writeln!(out, "branch {yes} {no}"),
@@ -505,6 +685,40 @@ mod tests {
             Node::Return(result),
         ];
         reject(&unit, &g, "read of uninitialized slot");
+    }
+
+    #[test]
+    fn sync_rejects_suspension_and_corrupt_typed_operands() {
+        let (mut unit, mut g) = fixture();
+        unit.functions[0].async_ = false;
+        reject(&unit, &g, "await in synchronous graph");
+        let flag = named(&g.slots[0], 9);
+        let bad = |op| Node::Return(Expr { op, ty: Some(Ty::Bool), line: 9 });
+        for (op, reason) in [
+            (Op::Borrow(Box::new(flag.clone()), false), "borrow type mismatch"),
+            (Op::Unary("*".into(), Box::new(flag.clone())), "unary operand"),
+            (Op::Invoke(Box::new(flag.clone()), vec![]), "indirect call"),
+            (Op::Index(Box::new(flag.clone()), Box::new(flag.clone())), "index type"),
+            (Op::Field(Box::new(flag.clone()), "absent".into()), "field type"),
+            (Op::Binary("+".into(), Box::new(flag.clone()), Box::new(flag.clone())), "binary operand"),
+        ] {
+            g.nodes = vec![bad(op)];
+            reject(&unit, &g, reason);
+        }
+    }
+
+    #[test]
+    fn sync_regions_reject_stale_loop_indices_and_escaped_transfers() {
+        let module = crate::parse_module(
+            "module test.loops\nnative { fn main() -> Unit { if false {print(1);} for i in 0..2 { continue; } } }",
+        ).unwrap();
+        let unit = check_program(&Program::single(module)).unwrap().unit;
+        let g = lower(0, &unit, &Symbols::new(&unit)).unwrap();
+        let Some(Region::For(pc, body)) = g.regions.last() else { panic!("missing loop") };
+        g.verify_regions(&g.regions, 0).unwrap();
+        assert_eq!(g.verify_regions(&[Region::For(*pc + 1, body.clone())], 0), Err(*pc + 1));
+        assert!(g.verify_regions(body, 0).is_err());
+        assert_eq!(g.verify_regions(&[Region::Step(usize::MAX)], 0), Err(usize::MAX));
     }
 
     #[test]

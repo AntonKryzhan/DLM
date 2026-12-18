@@ -1179,3 +1179,167 @@ fn trusted_dynamic_callbacks_carry_checked_execution_contracts() {
         "requires unsafe",
     );
 }
+
+#[test]
+fn sync_cfg_preserves_counted_loop_bounds_transfers_and_lexical_cleanup() {
+    let m = mir(r#"
+fn bound(calls: &mut USize) -> USize {
+    *calls = *calls + USize(1);
+    return 6;
+}
+fn choose(a: Buffer<U64>, keep: Bool) -> Buffer<U64> {
+    if keep { return move a; }
+    return buffer<U64>(0);
+}
+fn accumulate(slot_0: U64) -> U64 {
+    let mut calls: USize = 0;
+    let mut sum: U64 = slot_0;
+    for i in 0..bound(&mut calls) {
+        let mut row: Buffer<U64> = buffer<U64>(2);
+        row[0] = U64(i);
+        if i == USize(1) { continue; }
+        if i == USize(5) { break; }
+        let mut j: USize = 0;
+        while true {
+            j = j + USize(1);
+            if j == USize(1) { continue; }
+            sum = sum + row[0];
+            break;
+        }
+    }
+    assert(calls == USize(1));
+    if false { print("dead-then-arm"); }
+    while false { print("dead-loop-body"); }
+    if true { let copy: U64 = sum; return copy; }
+    else { print("dead-else-arm"); return 0; }
+}
+fn main() -> Unit {
+    let slot_0: U64 = 33;
+    let a: Buffer<U64> = choose(buffer<U64>(3), true);
+    let b: Buffer<U64> = choose(buffer<U64>(3), false);
+    assert(len(&a) == USize(3) && len(&b) == USize(0));
+    print(accumulate(slot_0));
+}
+"#);
+    let text = m.render();
+    assert!(text.contains("sync CFG file#0 params [0]"), "{text}");
+    assert!(text.contains(" branch ") && text.contains(" drop [") && text.contains(" jump "));
+    assert!(!text.contains(" L0 "));
+    let c = native::emit::emit(&m, true);
+    for dead in ["dead-then-arm", "dead-else-arm", "dead-loop-body"] {
+        assert!(!c.contains(dead));
+    }
+    let mut vm = native::vm::Vm::new(&m);
+    vm.run().unwrap();
+    assert_eq!(vm.output, ["42"]);
+    assert_eq!(run_c(&m), "42\n");
+}
+
+#[test]
+fn sync_cfg_empty_infinite_loop_still_charges_work() {
+    let m = mir("fn main() -> Unit { while true {} }");
+    let mut vm = native::vm::Vm::new(&m).with_step_limit(25);
+    assert!(vm.run().unwrap_err().contains("work budget exceeded"));
+}
+
+fn check_native_failure(program: &Program, expected: &str, line: usize, output: &[&str]) {
+    let failure = dlm_core::Runtime::new().run_program_partial(program).unwrap_err();
+    assert_eq!(failure.output, output);
+    let d = &failure.diagnostic;
+    assert_eq!(d.kind, dlm_core::DiagnosticKind::RuntimeError);
+    assert_eq!(d.line, Some(line), "{d:?}");
+    assert!(d.message.contains(expected), "{d:?}");
+    let m = native::check_program(program).unwrap();
+    let folder = dir();
+    let exe = native::build::build(&m, &folder.join("failure"), &Default::default(), false).unwrap();
+    let result = Command::new(exe).output().unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&result.stdout).lines().collect::<Vec<_>>(), output);
+    assert!(stderr.contains(expected), "{stderr}");
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn sync_cfg_failure_keeps_the_callee_site_through_calls_and_await() {
+    for (entry, prefix) in [
+        ("fn main() -> Unit { print(U8(7)); print(outer()); }", ""),
+        ("async fn main() -> Unit { print(U8(7)); print(await child()); }", "task failed "),
+    ] {
+        let source = format!(r#"module test.sync_error
+native {{
+    fn broken(x: U8) -> U8 {{
+        let y: U8 = x + U8(1);
+        return y;
+    }}
+    fn outer() -> U8 {{
+        let local: Buffer<U8> = buffer<U8>(4);
+        return broken(U8(255));
+    }}
+    async fn child() -> U8 {{ await yield_now(); return outer(); }}
+    {entry}
+}}"#);
+        let p = Program::single(parse_module(&source).unwrap());
+        check_native_failure(&p, &format!("{prefix}[sync broken file#0 L4] integer overflow"), 4, &["7"]);
+    }
+}
+
+#[test]
+fn sync_bridge_checks_result_shape_before_numeric_narrowing() {
+    let source = r#"module test.shape
+theory Numbers {
+    fn vector(x: NatVec) -> NatVec = x
+}
+native {
+    ordinary "Numbers.vector" fn convert(x: &Array<U16,2>) -> Array<U8,1>;
+    fn main() -> Unit {
+        let input: Array<U16,2> = array<Array<U16,2>>(U16(256),U16(10));
+        let result: Array<U8,1> = convert(&input);
+        print(result[0]);
+    }
+}"#;
+    for (length, cause) in [(1, "array length"), (2, "numeric narrowing")] {
+        let source = source.replace("Array<U8,1>", &format!("Array<U8,{length}>"));
+        let p = Program::single(parse_module(&source).unwrap());
+        check_native_failure(&p, &format!("[sync main file#0 L9] ordinary bridge {cause}"), 9, &[]);
+    }
+}
+
+#[test]
+fn sync_bridge_cached_targets_keep_distinct_theories_and_fresh_results() {
+    let p = Program::single(parse_module(r#"module test.cached
+theory A {
+    let offset = 1
+    fn apply(x: Nat) -> Nat = x + offset
+    fn bytes(x: Text) -> Text = x
+    fn signed(x: Int) -> Int = x
+    fn floating(x: Float) -> Float = x
+}
+theory B {
+    let offset = 2
+    fn apply(x: Nat) -> Nat = x + offset
+}
+native {
+    ordinary "A.apply" fn first(x: U64) -> U64;
+    ordinary "test.cached::B.apply" fn second(x: U64) -> U64;
+    ordinary "A.bytes" fn copy(x: &Buffer<U8>) -> Buffer<U8>;
+    ordinary "A.signed" fn signed(x: I64) -> I64;
+    ordinary "A.floating" fn floating(x: F32) -> F32;
+    fn main() -> Unit {
+        let empty: Buffer<U8> = zero<Buffer<U8>>();
+        let result: Buffer<U8> = copy(&empty);
+        assert(len(&result) == USize(0));
+        assert(signed(-9223372036854775808) == -9223372036854775808);
+        assert(bits(floating(-0.0)) == U32(0x80000000));
+        let mut sum: U64 = 0;
+        for i in 0..32 {
+            sum = sum + first(U64(i)) + second(U64(i));
+        }
+        print(sum);
+    }
+}"#).unwrap());
+    let m = native::check_program(&p).unwrap();
+    let report = dlm_core::Runtime::new().run_program(&p).unwrap();
+    assert_eq!(report.output, ["1088"]);
+    assert_eq!(run_c(&m), "1088\n");
+}

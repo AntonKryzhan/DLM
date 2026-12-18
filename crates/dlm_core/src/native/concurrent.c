@@ -44,7 +44,7 @@ typedef struct dn_pool dn_pool;
 typedef struct dn_task dn_task;
 typedef struct dn_executor {dn_pool *pool;uint64_t owner;} dn_executor;
 typedef struct {const char *function;uint32_t file;size_t line;} dnc_site;
-struct dn_task {dn_pool *pool;dn_task *next,*all_next,*observer;void(*run)(void*);bool(*poll)(void*);void(*dispose)(void*);void *data,*result;unsigned state;uint64_t wake_at;bool notified;_Atomic bool cancelled;dn_task *cancel_parent;_Atomic bool *cancel_group;char error[256];dnc_site site;};
+struct dn_task {dn_pool *pool;dn_task *next,*all_next,*observer;void(*run)(void*);bool(*poll)(void*);void(*dispose)(void*);void *data,*result;unsigned state;uint64_t wake_at;bool notified;_Atomic bool cancelled;dn_task *cancel_parent;_Atomic bool *cancel_group;char error[256];dnc_site site;const char *sync_site;};
 struct dn_pool {dnc_sync sync;dnc_thread *threads;size_t workers,capacity,queued,references,waiting_count,polling;bool closing,favor_waiting;dn_task *head,*tail,*tasks,*waiting,*waiting_tail;dn_executor*blocking;};
 static DN_TLS dn_task *dnc_current_task;
 static DN_TLS char dnc_failure[512];
@@ -58,9 +58,13 @@ static const char *dnc_task_error(const dn_task *task,unsigned status) {
  if(status==5)return "executor queue full or closed";
  if(status!=4 || !task->error[0])return "task failed";
  dnc_site site=task->site;
+ if((task->sync_site||site.function)&&dn_current)dn_current->site=NULL;
  if(dnc_current_task){
   if(site.function)dnc_current_task->site=site;
+  if(task->sync_site)dnc_current_task->sync_site=task->sync_site;
   snprintf(dnc_failure,sizeof dnc_failure,"%s",task->error);
+ }else if(task->sync_site){
+  snprintf(dnc_failure,sizeof dnc_failure,"task failed %s%s",task->sync_site,task->error);
  }else if(site.function){
   snprintf(dnc_failure,sizeof dnc_failure,"task failed [async %s file#%u L%zu] %s",site.function,(unsigned)site.file,site.line,task->error);
  }else{
@@ -115,10 +119,12 @@ static void dnc_execute(dn_task *task) {
  } else {
   failed = true;
   if (task->cancel_group) atomic_store_explicit(task->cancel_group, true, memory_order_release);
+  if(dn_error_site)task->sync_site=dn_error_site;
   snprintf(task->error, sizeof task->error, "%s", dn_error ? dn_error : "task failed");
   dnc_dispose_task_value(task);
  }
  dn_boundary_end(&boundary, failed);
+ dn_error_site = NULL;
  dn_error = NULL;
  dnc_current_task = previous;
  dn_pool *pool = task->pool;

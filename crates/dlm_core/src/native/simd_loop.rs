@@ -64,12 +64,14 @@ impl Emitter<'_> {
         index: &str,
         start: &str,
         limit: &str,
-        body: &[Stmt],
+        graph: &Graph,
+        body: &[Region],
     ) -> Option<String> {
         if self.frame {
             return None;
         }
-        let [Stmt::Set(dst, src)] = body else {
+        let [Region::Step(pc)] = body else { return None };
+        let Node::Set(dst, src) = &graph.nodes[*pc] else {
             return None;
         };
         let element = dst.ty().scalar()?;

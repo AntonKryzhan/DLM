@@ -12,6 +12,7 @@ pub(super) struct Slot {
 pub(super) enum Node {
     Eval(usize, Expr),
     Set(Expr, Expr),
+    Discard(Expr),
     Drop(Vec<usize>),
     Branch(Expr, usize, usize),
     Jump(usize),
@@ -25,6 +26,20 @@ pub(super) struct Graph {
     pub slots: Vec<Slot>,
     pub nodes: Vec<Node>,
     pub parameters: Vec<usize>,
+    pub regions: Vec<Region>,
+}
+
+// Structured regions refer to instructions, never to an unchecked second body.
+// The C backend needs lexical cleanup scopes and counted loops for SIMD dispatch.
+#[derive(Debug, Clone)]
+pub(super) enum Region {
+    Let(usize, bool),
+    Step(usize),
+    Block(Vec<Region>),
+    If(usize, Vec<Region>, Vec<Region>),
+    While(usize, Vec<Region>),
+    For(usize, Vec<Region>),
+    Transfer(usize, bool),
 }
 struct Loop {
     start: usize,
@@ -36,6 +51,7 @@ struct Builder<'a> {
     symbols: &'a Symbols,
     records: &'a [Record],
     graph: Graph,
+    sync: bool,
     bindings: BTreeMap<String, usize>,
     scopes: Vec<Vec<usize>>,
     loops: Vec<Loop>,
@@ -92,6 +108,10 @@ impl Builder<'_> {
     }
     fn renamed(&self, e: &Expr) -> Expr {
         let mut e = e.clone();
+        self.rename(&mut e);
+        e
+    }
+    fn rename(&self, e: &mut Expr) {
         match &mut e.op {
             Op::Name(n) => {
                 if let Some(id) = self.bindings.get(n) {
@@ -99,32 +119,31 @@ impl Builder<'_> {
                 }
             }
             Op::Unary(_, a) | Op::Borrow(a, _) | Op::Move(a) | Op::Await(a) | Op::Field(a, _) => {
-                **a = self.renamed(a)
+                self.rename(a)
             }
             Op::Binary(_, a, b) | Op::Index(a, b) | Op::IndexProven(a, b) => {
-                **a = self.renamed(a);
-                **b = self.renamed(b);
+                self.rename(a);
+                self.rename(b);
             }
             Op::Simd(_, _, args) => {
-                for a in args { *a = self.renamed(a); }
+                for a in args { self.rename(a); }
             }
             Op::Call(n, _, args) => {
                 let callback = self.symbols.resolve(n, args).callback();
                 for (i, a) in args.iter_mut().enumerate() {
                     if callback != Some(i) {
-                        *a = self.renamed(a);
+                        self.rename(a);
                     }
                 }
             }
             Op::Invoke(f, args) => {
-                **f = self.renamed(f);
+                self.rename(f);
                 for a in args {
-                    *a = self.renamed(a);
+                    self.rename(a);
                 }
             }
             _ => {}
         }
-        e
     }
     fn place(&mut self, e: &Expr, temps: &mut Vec<usize>) -> Expr {
         let mut e = e.clone();
@@ -145,7 +164,7 @@ impl Builder<'_> {
         e
     }
     fn expr(&mut self, e: &Expr, temps: &mut Vec<usize>) -> Expr {
-        if !suspends(e) {
+        if self.sync || !suspends(e) {
             return self.renamed(e);
         }
         let mut out = e.clone();
@@ -258,17 +277,26 @@ impl Builder<'_> {
             self.emit(Node::Drop(temps));
         }
     }
-    fn block(&mut self, body: &[Stmt]) {
-        let before = self.bindings.clone();
+    fn block(&mut self, body: &[Stmt]) -> Vec<Region> {
         self.scopes.push(Vec::new());
+        let mut regions = Vec::new();
         for stmt in body {
-            self.stmt(stmt);
+            let region = self.stmt(stmt);
+            if self.sync {
+                regions.push(region);
+            }
         }
         let vars = self.scopes.pop().unwrap();
         self.drop_temps(vars);
-        self.bindings = before;
+        // The checker forbids shadowing live bindings. Restore only this scope.
+        for stmt in body {
+            if let Stmt::Let { name, .. } = stmt {
+                self.bindings.remove(name);
+            }
+        }
+        regions
     }
-    fn exit_loop(&mut self, is_break: bool) {
+    fn exit_loop(&mut self, is_break: bool) -> Region {
         let depth = self.loops.last().unwrap().depth;
         let scopes = self.scopes[depth..]
             .iter()
@@ -283,11 +311,13 @@ impl Builder<'_> {
         } else {
             l.continues.push(pc)
         }
+        Region::Transfer(pc, is_break)
     }
-    fn stmt(&mut self, s: &Stmt) {
+    fn stmt(&mut self, s: &Stmt) -> Region {
+        let pc = self.graph.nodes.len();
         match s {
             Stmt::Let {
-                name, ty, value, ..
+                name, ty, value, mutable, ..
             } => {
                 let mut temps = Vec::new();
                 let value = self.expr(value, &mut temps);
@@ -295,6 +325,11 @@ impl Builder<'_> {
                 self.emit(Node::Eval(id, value));
                 self.bindings.insert(name.clone(), id);
                 self.drop_temps(temps);
+                Region::Let(pc, *mutable)
+            }
+            Stmt::Set(a, b) if self.sync => {
+                self.emit(Node::Set(self.renamed(a), self.renamed(b)));
+                Region::Step(pc)
             }
             Stmt::Set(a, b) => {
                 let mut temps = Vec::new();
@@ -303,20 +338,27 @@ impl Builder<'_> {
                 let a = self.place(a, &mut temps);
                 self.emit(Node::Set(a, self.value(id, b_line(s))));
                 self.drop_temps(temps);
+                Region::Step(pc)
+            }
+            Stmt::Expr(e) if self.sync => {
+                self.emit(Node::Discard(self.renamed(e)));
+                Region::Step(pc)
             }
             Stmt::Expr(e) => {
                 let mut temps = Vec::new();
                 let e = self.expr(e, &mut temps);
-                let id = self.save(e, &mut temps);
-                let _ = id;
+                self.save(e, &mut temps);
                 self.drop_temps(temps);
+                Region::Step(pc)
             }
             Stmt::Return(Some(e), _) => {
                 let value = self.expr(e, &mut Vec::new());
                 self.emit(Node::Return(value));
+                Region::Step(pc)
             }
             Stmt::Return(None, line) => {
                 self.emit(Node::ReturnUnit(*line));
+                Region::Step(pc)
             }
             Stmt::If(c, a, b) => {
                 let mut temps = Vec::new();
@@ -324,17 +366,18 @@ impl Builder<'_> {
                 let branch = self.emit(Node::Branch(c, 0, 0));
                 let yes = self.graph.nodes.len();
                 self.drop_temps(temps.clone());
-                self.block(a);
+                let then_body = self.block(a);
                 let jump = self.emit(Node::Jump(0));
                 let no = self.graph.nodes.len();
                 self.drop_temps(temps);
-                self.block(b);
+                let else_body = self.block(b);
                 let end = self.graph.nodes.len();
                 self.patch(jump, end);
                 if let Node::Branch(_, a, b) = &mut self.graph.nodes[branch] {
                     *a = yes;
                     *b = no;
                 }
+                Region::If(branch, then_body, else_body)
             }
             Stmt::While(c, b) => {
                 let start = self.graph.nodes.len();
@@ -349,7 +392,7 @@ impl Builder<'_> {
                     continues: Vec::new(),
                     depth: self.scopes.len(),
                 });
-                self.block(b);
+                let region = self.block(b);
                 self.emit(Node::Jump(start));
                 let end = self.graph.nodes.len();
                 self.drop_temps(temps);
@@ -365,6 +408,7 @@ impl Builder<'_> {
                 for pc in l.continues {
                     self.patch(pc, l.start)
                 }
+                Region::While(branch, region)
             }
             Stmt::For(name, a, b, body) => {
                 let line = a.line;
@@ -393,7 +437,7 @@ impl Builder<'_> {
                     continues: Vec::new(),
                     depth: self.scopes.len(),
                 });
-                self.block(body);
+                let region = self.block(body);
                 let increment = self.graph.nodes.len();
                 let add = Expr {
                     op: Op::Binary(
@@ -429,10 +473,11 @@ impl Builder<'_> {
                 } else {
                     self.bindings.remove(name);
                 }
+                Region::For(pc, region)
             }
             Stmt::Break(_) => self.exit_loop(true),
             Stmt::Continue(_) => self.exit_loop(false),
-            Stmt::Block(b) | Stmt::Unsafe(b) => self.block(b),
+            Stmt::Block(b) | Stmt::Unsafe(b) => Region::Block(self.block(b)),
         }
     }
 }
@@ -445,7 +490,7 @@ fn b_line(s: &Stmt) -> usize {
 }
 pub(super) fn lower(function: usize, unit: &Unit, symbols: &Symbols) -> Result<Graph, Diagnostic> {
     let f = &unit.functions[function];
-    let body = f.body.as_ref().ok_or_else(|| error(f.line, "missing async body").in_source(&f.source))?;
+    let body = f.body.as_ref().ok_or_else(|| error(f.line, "missing native body").in_source(&f.source))?;
     let mut b = Builder {
         symbols,
         records: &unit.records,
@@ -454,7 +499,9 @@ pub(super) fn lower(function: usize, unit: &Unit, symbols: &Symbols) -> Result<G
             slots: Vec::new(),
             nodes: Vec::new(),
             parameters: Vec::new(),
+            regions: Vec::new(),
         },
+        sync: !f.async_,
         bindings: BTreeMap::new(),
         scopes: vec![Vec::new()],
         loops: Vec::new(),
@@ -464,7 +511,7 @@ pub(super) fn lower(function: usize, unit: &Unit, symbols: &Symbols) -> Result<G
         b.graph.parameters.push(id);
         b.bindings.insert(name.clone(), id);
     }
-    b.block(body);
+    b.graph.regions = b.block(body);
     if f.ret == Ty::Unit {
         b.emit(Node::ReturnUnit(f.line));
     }

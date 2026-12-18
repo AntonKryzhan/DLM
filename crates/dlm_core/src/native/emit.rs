@@ -1,4 +1,5 @@
 use super::*;
+use super::async_core::{Graph, Node, Region};
 use std::fmt::Write;
 pub const RUNTIME: &str = concat!(include_str!("runtime.c"), "\n", include_str!("advanced_dsp.c"), "\n", include_str!("dsp_filters.c"), "\n", include_str!("realtime_dsp.c"));
 pub fn c_type(t: &Ty) -> String {
@@ -760,7 +761,7 @@ struct Emitter<'a> {
     temp: usize,
     locals: Vec<Vec<(String, Ty)>>,
     guards: Vec<Option<String>>,
-    owned_params: BTreeSet<String>,
+    params: BTreeMap<String, String>,
     loops: Vec<usize>,
     frame: bool,
     vector_loop: bool,
@@ -770,11 +771,7 @@ struct Emitter<'a> {
 impl Emitter<'_> {
     fn local(&self, n: &str) -> String {
         if self.frame {return format!("frame->{n}");}
-        if self.owned_params.contains(n) {
-            format!("dn_param_{n}")
-        } else {
-            local(n)
-        }
+        self.params.get(n).cloned().unwrap_or_else(|| format!("dn_{n}"))
     }
     fn tmp(&mut self) -> String {
         let n = self.temp;
@@ -1323,20 +1320,16 @@ impl Emitter<'_> {
         self.guards[index] = Some(g.clone());
         format!("dn_boundary {g}={{0}};jmp_buf {j};{g}.jump=&{j};{g}.previous=dn_current;{g}.foreign_marker=dn_foreign_context;dn_current=&{g};if(DN_SETJMP({j})){{dn_current={g}.previous;{}dn_boundary_end(&{g},1);dn_raise();}}\n",self.drop_scope(index))
     }
-    fn block(&mut self, b: &[Stmt]) -> String {
+    fn block(&mut self, g: &Graph, b: &[Region]) -> String {
         let previous_intervals = self.intervals.clone();
         let owned: Vec<_> = b
             .iter()
             .filter_map(|s| {
-                if let Stmt::Let { name, ty, .. } = s {
-                    if check::owned(ty, &self.mir.unit.records) {
-                        Some((name.clone(), ty.clone()))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
+                let Region::Let(pc, _) = s else { return None };
+                let Node::Eval(id, _) = &g.nodes[*pc] else { unreachable!() };
+                let slot = &g.slots[*id];
+                check::owned(&slot.ty, &self.mir.unit.records)
+                    .then(|| (slot.name.clone(), slot.ty.clone()))
             })
             .collect();
         self.locals.push(owned.clone());
@@ -1348,7 +1341,7 @@ impl Emitter<'_> {
         }
         o.push_str(&self.guard(index));
         for s in b {
-            o.push_str(&self.stmt(s));
+            o.push_str(&self.region(g, s));
         }
         o.push_str(&self.cleanup(index));
         self.locals.pop();
@@ -1357,12 +1350,54 @@ impl Emitter<'_> {
         o.push_str("}\n");
         o
     }
-    fn stmt(&mut self, s: &Stmt) -> String {
+    fn assignment(&mut self, a: &Expr, b: &Expr) -> String {
+        let p = self.place(a);
+        let v = self.expr(b);
+        let ptr = self.tmp();
+        let tmp = self.tmp();
+        let owned = check::owned(a.ty(), &self.mir.unit.records);
+        let drop = if owned {
+            format!(
+                "{}({ptr});{}(&{tmp});",
+                drop_name(a.ty()),
+                retain_name(a.ty())
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "{{ {} {tmp}={v};{adopt}{} {}*{ptr}=&({p});{drop}*{ptr}={tmp}; }}\n",
+            c_type(a.ty()),
+            c_type(a.ty()),
+            if owned { "volatile " } else { "" },
+            adopt = if owned {
+                format!("{}(&{tmp});", adopt_name(a.ty()))
+            } else {
+                String::new()
+            }
+        )
+    }
+    fn located(&self, g: &Graph, line: usize, code: String) -> String {
+        let f = &self.mir.unit.functions[g.function];
+        if !self.mir.effects[&f.name].fail {
+            return code;
+        }
+        let site = q(&format!("[sync {} {} L{line}] ", f.name, f.source.id));
+        format!("DN_AT({site},{code})")
+    }
+    fn sync_expr(&mut self, g: &Graph, e: &Expr) -> String {
+        let code = self.expr(e);
+        match e.op {
+            Op::Number(_) | Op::Bool(_) | Op::Name(_) | Op::Text(_) => code,
+            _ => self.located(g, e.line, code),
+        }
+    }
+    fn region(&mut self, g: &Graph, s: &Region) -> String {
         match s {
-            Stmt::Let {
-                name, ty, mutable, value, ..
-            } => {
-                let code = self.expr(value);
+            Region::Let(pc, mutable) => {
+                let Node::Eval(id, value) = &g.nodes[*pc] else { unreachable!() };
+                let (name, ty) = (&g.slots[*id].name, &g.slots[*id].ty);
+                let code = self.sync_expr(g, value);
                 if self.range_proofs && !*mutable && *ty == Ty::Scalar(Scalar::USize) {
                     if let Some(range) = check::usize_interval(value, &self.intervals) {
                         self.intervals.insert(name.clone(), range);
@@ -1378,38 +1413,25 @@ impl Emitter<'_> {
                     format!("{} {}={code};\n", c_type(ty), self.local(name))
                 }
             }
-            Stmt::Set(a, b) => {
-                let p = self.place(a);
-                let v = self.expr(b);
-                let ptr = self.tmp();
-                let tmp = self.tmp();
-                let owned = check::owned(a.ty(), &self.mir.unit.records);
-                let drop = if owned {
-                    format!(
-                        "{}({ptr});{}(&{tmp});",
-                        drop_name(a.ty()),
-                        retain_name(a.ty())
-                    )
-                } else {
-                    String::new()
-                };
-                format!(
-                    "{{ {} {tmp}={v};{adopt}{} {}*{ptr}=&({p});{drop}*{ptr}={tmp}; }}\n",
-                    c_type(a.ty()),
-                    c_type(a.ty()),
-                    if owned { "volatile " } else { "" },
-                    adopt = if owned {
-                        format!("{}(&{tmp});", adopt_name(a.ty()))
-                    } else {
-                        String::new()
+            Region::Step(pc) => {
+                let e = match &g.nodes[*pc] {
+                    Node::Set(a, b) => {
+                        let code = self.assignment(a, b);
+                        let f = &self.mir.unit.functions[g.function];
+                        if !self.mir.effects[&f.name].fail {
+                            return code;
+                        }
+                        let assigned = self.located(g, a.line, format!("({{ {code}0; }})"));
+                        return format!("(void){assigned};\n");
                     }
-                )
-            }
-            Stmt::Expr(e) => format!("(void)({});\n", self.expr(e)),
-            Stmt::Return(e, _) => {
+                    Node::Discard(e) => return format!("(void)({});\n", self.sync_expr(g, e)),
+                    Node::Return(value) => Some(value),
+                    Node::ReturnUnit(_) => None,
+                    _ => unreachable!("verified synchronous instruction"),
+                };
                 let code = e
                     .as_ref()
-                    .map(|e| self.expr(e))
+                    .map(|e| self.sync_expr(g, e))
                     .unwrap_or_else(|| "0".into());
                 let c = e
                     .as_ref()
@@ -1426,42 +1448,50 @@ impl Emitter<'_> {
                     self.cleanup(0)
                 )
             }
-            Stmt::If(c, a, b) => {
-                let c = self.expr(c);
-                let a = self.block(a);
-                let b = self.block(b);
+            Region::If(pc, a, b) => {
+                let Node::Branch(c, ..) = &g.nodes[*pc] else { unreachable!() };
+                let c = self.sync_expr(g, c);
+                let a = self.block(g, a);
+                let b = self.block(g, b);
                 format!("if({c}){a}else{b}")
             }
-            Stmt::While(c, b) => {
-                let c = self.expr(c);
+            Region::While(pc, b) => {
+                let c = match &g.nodes[*pc] {
+                    Node::Branch(c, ..) => self.sync_expr(g, c),
+                    Node::Jump(_) => "1".into(),
+                    _ => unreachable!("verified loop header"),
+                };
                 self.loops.push(self.locals.len());
-                let body = self.block(b);
+                let body = self.block(g, b);
                 self.loops.pop();
                 format!("while({c}){body}")
             }
-            Stmt::For(n, a, b, body) => {
+            Region::For(pc, body) => {
+                let Node::Eval(index, a) = &g.nodes[*pc] else { unreachable!() };
+                let Node::Eval(_, b) = &g.nodes[*pc + 1] else { unreachable!() };
+                let n = &g.slots[*index].name;
                 let range = if self.range_proofs { check::usize_loop_interval(a, b, &self.intervals) } else { None };
-                let a = self.expr(a);
-                let b = self.expr(b);
+                let a = self.sync_expr(g, a);
+                let b = self.sync_expr(g, b);
                 let lim = self.tmp();
                 let start = self.tmp();
-                let vector = self.simd_loop(n, &start, &lim, body);
+                let vector = self.simd_loop(n, &start, &lim, g, body);
                 self.vector_loop |= vector.is_some();
                 let vector = vector.unwrap_or_default();
                 self.loops.push(self.locals.len());
                 if let Some(range) = range {
                     self.intervals.insert(n.clone(), range);
                 }
-                let body = self.block(body);
+                let body = self.block(g, body);
                 self.intervals.remove(n);
                 self.loops.pop();
                 format!("{{ size_t {start}={a};size_t {lim}={b};{vector}for(size_t {}={start};{}<{lim};{}++){body} }}\n",self.local(n),self.local(n),self.local(n))
             }
-            Stmt::Break(_) => format!("{}break;\n", self.cleanup(*self.loops.last().unwrap())),
-            Stmt::Continue(_) => {
-                format!("{}continue;\n", self.cleanup(*self.loops.last().unwrap()))
+            Region::Transfer(_, is_break) => {
+                let transfer = if *is_break { "break" } else { "continue" };
+                format!("{}{transfer};\n", self.cleanup(*self.loops.last().unwrap()))
             }
-            Stmt::Unsafe(b) | Stmt::Block(b) => self.block(b),
+            Region::Block(b) => self.block(g, b),
         }
     }
 }
@@ -1500,13 +1530,13 @@ pub(super) fn emit_prepared(m: &Mir, plan: &ExecutionPlan, executable: bool) -> 
     let os = m.unit.functions.iter().any(|f| f.library.as_deref() == Some("dlm.os.v1"));
     let http = m.unit.functions.iter().any(|f| f.library.as_deref() == Some("dlm.http.v1"));
     let network = http || m.unit.functions.iter().any(|f| matches!(f.library.as_deref(), Some("dlm.net.v1" | "dlm.nodes.v1")));
-    let ordinary = super::bridge::lower(&m.unit).expect("verified ordinary bridge");
+    let ordinary = plan.ordinary.as_ref();
     let font = m.unit.functions.iter().any(|f| f.library.as_deref() == Some("dlm.font.v1"));
     let legacy_needed = gui || font || ordinary.is_some();
     let mut out = String::new();
     if legacy_needed {
         out.push_str("static _Noreturn void dn_legacy_error(const char *);\n");
-        let ordinary_c = ordinary.as_ref().map(crate::backend_c::emit_c);
+        let ordinary_c = ordinary.map(|bridge| crate::backend_c::emit_c(&bridge.ir));
         let legacy = ordinary_c
             .as_deref()
             .unwrap_or(crate::backend_c::C_RUNTIME)
@@ -1650,43 +1680,38 @@ pub(super) fn emit_prepared(m: &Mir, plan: &ExecutionPlan, executable: bool) -> 
         .iter()
         .filter(|f| !f.async_ && (f.body.is_some() || f.ordinary.is_some()))
     {
-        let owned_params = f
-            .params
-            .iter()
-            .filter(|(_, t)| check::owned(t, &m.unit.records))
-            .map(|(n, _)| n.clone())
-            .collect();
+        let graph = plan.graph(&f.name);
         let mut e = Emitter {
             mir: m,
             plan,
             temp: 0,
-            locals: vec![f.params.clone()],
+            locals: vec![Vec::new()],
             guards: vec![None],
-            owned_params,
+            params: BTreeMap::new(),
             loops: vec![],
             frame: false,
             vector_loop: false,
             range_proofs: check::range_proofs_enabled(f),
             intervals: check::USizeIntervals::new(),
         };
-        let mut preamble = String::new();
-        for (n, t) in &f.params {
-            if check::owned(t, &m.unit.records) {
-                writeln!(
-                    preamble,
-                    "{} volatile {}={};",
-                    c_type(t),
-                    e.local(n),
+        let body = if let Some(g) = graph {
+            let mut preamble = String::new();
+            for ((n, t), id) in f.params.iter().zip(&g.parameters) {
+                let slot = &g.slots[*id].name;
+                let binding = if check::owned(t, &m.unit.records) {
+                    let binding = format!("dn_param_{n}");
+                    writeln!(preamble, "{} volatile {binding}={};", c_type(t), local(n)).unwrap();
+                    e.locals[0].push((slot.clone(), t.clone()));
+                    binding
+                } else {
                     local(n)
-                )
-                .unwrap();
+                };
+                e.params.insert(slot.clone(), binding);
             }
-        }
-        preamble.push_str(&e.guard(0));
-        let body = if f.ordinary.is_some() {
-            super::bridge::c_body(&m.unit, ordinary.as_ref().unwrap(), f)
+            preamble.push_str(&e.guard(0));
+            format!("{preamble}{}", e.block(g, &g.regions))
         } else {
-            format!("{preamble}{}", e.block(f.body.as_ref().unwrap()))
+            super::bridge::c_body(&m.unit, ordinary.unwrap(), f)
         };
         let cleanup = e.cleanup(0);
         let end = if f.ret == Ty::Unit { "return 0;" } else { "dn_fail(\"missing native return\");" };
@@ -1747,7 +1772,7 @@ pub(super) fn emit_prepared(m: &Mir, plan: &ExecutionPlan, executable: bool) -> 
             let begin=if os {"dno_process_begin(argc,argv);"}else{""};
             let end=if os {"dno_process_end();"}else{""};
             let execute=if f.ret==Ty::Unit {format!("(void){call};int status=0;")}else{format!("int status={call};")};
-            out.push_str(&format!("{signature}{{(void)dlm_native_thread_init();dn_boundary b={{0}};jmp_buf dn_jump;b.jump=&dn_jump;b.foreign_marker=dn_foreign_context;dn_current=&b;dn_fp_begin(&b);if(DN_SETJMP(dn_jump)){{dn_boundary_end(&b,1);{end}fprintf(stderr,\"DLM native error: %s\\n\",dn_error);return 1;}}{begin}{execute}{end}dn_boundary_end(&b,0);(void)dlm_native_runtime_shutdown();return status;}}\n"));
+            out.push_str(&format!("{signature}{{(void)dlm_native_thread_init();dn_boundary b={{0}};jmp_buf dn_jump;b.jump=&dn_jump;b.foreign_marker=dn_foreign_context;dn_current=&b;dn_fp_begin(&b);if(DN_SETJMP(dn_jump)){{dn_boundary_end(&b,1);{end}fprintf(stderr,\"DLM native error: %s%s\\n\",dn_error_site?dn_error_site:\"\",dn_error);return 1;}}{begin}{execute}{end}dn_boundary_end(&b,0);(void)dlm_native_runtime_shutdown();return status;}}\n"));
         } else {
             out.push_str("int main(void){return 0;}\n");
         }

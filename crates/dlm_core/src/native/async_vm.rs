@@ -239,76 +239,77 @@ impl Future {
         }
     }
 }
-fn clean(frame: &Frame, env: &mut BTreeMap<String, Cell>) {
-    for slot in frame.graph.slots.iter().rev() {
+pub(super) fn clean(graph: &Graph, mir: &Mir, env: &mut BTreeMap<String, Cell>) {
+    for slot in graph.slots.iter().rev() {
         if let Some(value) = env.remove(&slot.name) {
-            dispose_cell(&value, &slot.ty, &frame.program.mir);
+            dispose_cell(&value, &slot.ty, mir);
         }
     }
 }
-fn put(frame: &Frame, env: &mut BTreeMap<String, Cell>, id: usize, value: Value) {
-    let slot = &frame.graph.slots[id];
-    if let Some(old) = env.remove(&slot.name) {
-        dispose_cell(&old, &slot.ty, &frame.program.mir);
+fn put(graph: &Graph, mir: &Mir, env: &mut BTreeMap<String, Cell>, id: usize, value: Value) {
+    let slot = &graph.slots[id];
+    if let Some(old) = env.get(&slot.name) {
+        dispose_cell(old, &slot.ty, mir);
+        *old.borrow_mut() = value;
+    } else {
+        env.insert(slot.name.clone(), Rc::new(RefCell::new(value)));
     }
-    env.insert(slot.name.clone(), Rc::new(RefCell::new(value)));
 }
-fn poll_frame(frame: &mut Frame, ctx: &PollContext) -> Result<Option<Wire>, String> {
-    let program = frame.program.clone();
-    let mut vm = Vm::from_shared(&program).with_step_limit(ctx.limit);
-    vm.deterministic = ctx.pool.deterministic;
-    vm.steps = frame.steps;
-    vm.cancellation = Some(ctx.cancel.clone());
-    vm.task_pool = Some(ctx.pool.clone());
-    vm.task_output = Some(ctx.output.clone());
-    let mut env = std::mem::take(&mut frame.values)
-        .into_iter()
-        .map(|(name, v)| (name, Rc::new(RefCell::new(v.value()))))
-        .collect::<BTreeMap<_, _>>();
-    let result: Result<Option<Wire>, String> = (|| loop {
+
+// Synchronous calls keep their cells (including references) on this thread.
+// Only suspension and task transfer require serialization through Wire.
+pub(super) fn execute(
+    vm: &mut Vm<'_>,
+    graph: &Graph,
+    pc: &mut usize,
+    env: &mut BTreeMap<String, Cell>,
+    ctx: Option<&PollContext>,
+) -> Result<Option<Value>, String> {
+    loop {
         vm.step()?;
-        let node = frame
-            .graph
-            .nodes
-            .get(frame.pc)
-            .ok_or("invalid async continuation")?;
+        let node = graph.nodes.get(*pc).ok_or("invalid native continuation")?;
         match node {
             Node::Eval(id, e) => {
-                let value = vm.expr(e, &mut env)?;
-                put(frame, &mut env, *id, value);
-                frame.pc += 1;
+                let value = vm.expr(e, env)?;
+                put(graph, vm.mir, env, *id, value);
+                *pc += 1;
+            }
+            Node::Discard(e) => {
+                vm.expr(e, env)?;
+                *pc += 1;
             }
             Node::Set(a, b) => {
-                let value = vm.expr(b, &mut env)?;
-                let place = vm.place(a, &mut env)?;
-                dispose_cell(&place, a.ty(), &frame.program.mir);
+                let value = vm.expr(b, env)?;
+                let place = vm.place(a, env)?;
+                dispose_cell(&place, a.ty(), vm.mir);
                 *place.borrow_mut() = value;
-                frame.pc += 1;
+                *pc += 1;
             }
             Node::Drop(ids) => {
                 for &id in ids.iter().rev() {
-                    let slot = &frame.graph.slots[id];
+                    let slot = &graph.slots[id];
                     if let Some(value) = env.remove(&slot.name) {
-                        dispose_cell(&value, &slot.ty, &frame.program.mir);
+                        dispose_cell(&value, &slot.ty, vm.mir);
                     }
                 }
-                frame.pc += 1;
+                *pc += 1;
             }
-            Node::Jump(pc) => frame.pc = *pc,
+            Node::Jump(target) => *pc = *target,
             Node::Branch(e, a, b) => {
-                let Value::Bool(test) = vm.expr(e, &mut env)? else {
-                    return Err("invalid async branch".into());
+                let Value::Bool(test) = vm.expr(e, env)? else {
+                    return Err("invalid native branch".into());
                 };
-                frame.pc = if test { *a } else { *b };
+                *pc = if test { *a } else { *b };
             }
-            Node::ReturnUnit(_) => return Ok(Some(Wire::Unit)),
+            Node::ReturnUnit(_) => return Ok(Some(Value::Unit)),
             Node::Return(e) => {
-                let result = Wire::take(vm.expr(e, &mut env)?)?;
+                let result = vm.expr(e, env)?;
                 return Ok(Some(result));
             }
             Node::Await { input, output, .. } => {
+                let ctx = ctx.ok_or("suspension outside async function")?;
                 let value = env
-                    .get(&frame.graph.slots[*input].name)
+                    .get(&graph.slots[*input].name)
                     .ok_or("missing await operand")?
                     .borrow()
                     .clone();
@@ -324,19 +325,34 @@ fn poll_frame(frame: &mut Frame, ctx: &PollContext) -> Result<Option<Wire>, Stri
                         if status < 2 {
                             return Ok(None);
                         }
-                        t.take(&mut vm)?
+                        t.take(vm)?
                     }
                     _ => return Err("invalid await operand".into()),
                 };
-                let slot = &frame.graph.slots[*input];
+                let slot = &graph.slots[*input];
                 if let Some(old) = env.remove(&slot.name) {
-                    dispose_cell(&old, &slot.ty, &frame.program.mir);
+                    dispose_cell(&old, &slot.ty, vm.mir);
                 }
-                put(frame, &mut env, *output, value);
-                frame.pc += 1;
+                put(graph, vm.mir, env, *output, value);
+                *pc += 1;
             }
         }
-    })();
+    }
+}
+fn poll_frame(frame: &mut Frame, ctx: &PollContext) -> Result<Option<Wire>, String> {
+    let program = frame.program.clone();
+    let mut vm = Vm::from_shared(&program).with_step_limit(ctx.limit);
+    vm.deterministic = ctx.pool.deterministic;
+    vm.steps = frame.steps;
+    vm.cancellation = Some(ctx.cancel.clone());
+    vm.task_pool = Some(ctx.pool.clone());
+    vm.task_output = Some(ctx.output.clone());
+    let mut env = std::mem::take(&mut frame.values)
+        .into_iter()
+        .map(|(name, v)| (name, Rc::new(RefCell::new(v.value()))))
+        .collect::<BTreeMap<_, _>>();
+    let result = execute(&mut vm, &frame.graph, &mut frame.pc, &mut env, Some(ctx))
+        .and_then(|value| value.map(Wire::take).transpose());
     frame.steps = vm.steps;
     ctx.output.lock().unwrap().extend(vm.output);
     match result {
@@ -349,11 +365,11 @@ fn poll_frame(frame: &mut Frame, ctx: &PollContext) -> Result<Option<Wire>, Stri
             Ok(None)
         }
         Ok(Some(value)) => {
-            clean(frame, &mut env);
+            clean(&frame.graph, &program.mir, &mut env);
             Ok(Some(value))
         }
         Err(e) => {
-            clean(frame, &mut env);
+            clean(&frame.graph, &program.mir, &mut env);
             let diagnostic = ctx.failure.get_or_init(|| {
                 vm.failure.take().unwrap_or_else(|| {
                     let f = &program.mir.unit.functions[frame.graph.function];

@@ -142,22 +142,23 @@ impl Value {
         }
     }
 }
-#[derive(Debug)]
-enum Flow {
-    Next,
-    Return(Value),
-    Break,
-    Continue,
+pub(crate) struct SharedProgram {
+    pub(crate) mir: Mir,
+    pub(super) plan: Arc<ExecutionPlan>,
 }
-pub(super) struct SharedProgram {
-    pub mir: Mir,
-    pub plan: Arc<ExecutionPlan>,
+impl SharedProgram {
+    pub(crate) fn checked(program: &Program) -> Result<Arc<Self>, Diagnostic> {
+        let (mir, plan) = check::check_prepared(collect(program))
+            .map_err(|d| d.into_iter().next().unwrap())?;
+        Ok(Arc::new(Self { mir, plan: Arc::new(plan) }))
+    }
 }
 
 pub struct Vm<'a> {
     pub(super) mir: &'a Mir,
     pub(super) plan: Arc<ExecutionPlan>,
     shared: Option<Arc<SharedProgram>>,
+    pub(super) ordinary: Option<Box<crate::runtime::Runtime>>,
     pub(super) failure: Option<Arc<Diagnostic>>,
     cleanup_errors: Rc<RefCell<Vec<String>>>,
     pub output: Vec<String>,
@@ -175,7 +176,7 @@ impl<'a> Vm<'a> {
         Self::with_plan(mir, Arc::new(ExecutionPlan::new(mir)), None)
     }
 
-    pub(super) fn from_shared(program: &'a Arc<SharedProgram>) -> Self {
+    pub(crate) fn from_shared(program: &'a Arc<SharedProgram>) -> Self {
         Self::with_plan(&program.mir, program.plan.clone(), Some(program.clone()))
     }
 
@@ -191,6 +192,7 @@ impl<'a> Vm<'a> {
             mir,
             plan,
             shared,
+            ordinary: None,
             failure: None,
             cleanup_errors: Rc::new(RefCell::new(Vec::new())),
             output: vec![],
@@ -280,29 +282,24 @@ impl<'a> Vm<'a> {
         if f.params.len() != args.len() {
             return Err("native argument arity mismatch".into());
         }
+        self.plan.verify().map_err(|d| d.message)?;
         if f.async_ {
-            self.plan.verify().map_err(|d| d.message)?;
             return Ok(Value::Future(super::async_vm::Future::function(self.share(), f, args)?));
         }
         if f.ordinary.is_some() {
             return super::bridge::call(self, f, args);
         }
-        let body = f.body.as_ref().ok_or_else(|| {
+        let graph = self.plan.graph(name).cloned().ok_or_else(|| {
             format!("foreign function {name} requires a native host; use dlm build")
         })?;
-        let mut env: BTreeMap<String, Cell> = f
-            .params
-            .iter()
-            .zip(args)
-            .map(|((n, _), v)| (n.clone(), cell(v)))
+        let mut env = graph.parameters.iter().zip(args)
+            .map(|(&id, value)| (graph.slots[id].name.clone(), cell(value)))
             .collect();
         self.depth += 1;
-        let result = self.block(body, &mut env);
-        for (name, ty) in f.params.iter().rev() {
-            if let Some(value) = env.remove(name) {
-                dispose_cell(&value, ty, self.mir);
-            }
-        }
+        let mut pc = 0;
+        let result = async_vm::execute(self, &graph, &mut pc, &mut env, None)
+            .and_then(|v| v.ok_or_else(|| "unexpected native suspension".to_string()));
+        async_vm::clean(&graph, self.mir, &mut env);
         self.depth -= 1;
         self.flush_tasks();
         if result.is_ok() {
@@ -310,11 +307,16 @@ impl<'a> Vm<'a> {
                 return Err(error);
             }
         }
-        match result? {
-            Flow::Return(v) => Ok(v),
-            Flow::Next if f.ret == Ty::Unit => Ok(Value::Unit),
-            _ => Err("missing native return".into()),
+        if let Err(cause) = &result {
+            self.failure.get_or_insert_with(|| {
+                let line = graph.nodes.get(pc).map_or(f.line, |node| node.line(f));
+                let prefix = if self.cancellation.is_some() { "task failed " } else { "" };
+                let message = format!("{prefix}[sync {} {} L{line}] {cause}", f.name, f.source.id);
+                Arc::new(Diagnostic::error(DiagnosticKind::RuntimeError, Some(line), message)
+                    .in_source(&f.source))
+            });
         }
+        result
     }
     pub(crate) fn run_diagnostic(&mut self) -> Result<(), Diagnostic> {
         self.run().map_err(|message| {
@@ -1337,90 +1339,6 @@ impl<'a> Vm<'a> {
             ),
             _ => Err(format!("unknown native interpreter operation {n}")),
         }
-    }
-    fn block(&mut self, b: &[Stmt], env: &mut BTreeMap<String, Cell>) -> Result<Flow, String> {
-        let names: BTreeSet<_> = env.keys().cloned().collect();
-        let result = (|| {
-            for s in b {
-                self.step()?;
-                match s {
-                    Stmt::Let { name, value, .. } => {
-                        let v = self.expr(value, env)?;
-                        env.insert(name.clone(), cell(v));
-                    }
-                    Stmt::Set(a, b) => {
-                        let v = self.expr(b, env)?;
-                        let p = self.place(a, env)?;
-                        dispose_cell(&p, a.ty(), self.mir);
-                        *p.borrow_mut() = v;
-                    }
-                    Stmt::Expr(e) => {
-                        self.expr(e, env)?;
-                    }
-                    Stmt::Return(e, _) => {
-                        return Ok(Flow::Return(if let Some(e) = e {
-                            self.expr(e, env)?
-                        } else {
-                            Value::Unit
-                        }))
-                    }
-                    Stmt::If(c, a, b) => {
-                        let c = self.expr(c, env)?.bool()?;
-                        match self.block(if c { a } else { b }, env)? {
-                            Flow::Next => {}
-                            f => return Ok(f),
-                        }
-                    }
-                    Stmt::While(c, b) => {
-                        while self.expr(c, env)?.bool()? {
-                            match self.block(b, env)? {
-                                Flow::Break => break,
-                                Flow::Return(v) => return Ok(Flow::Return(v)),
-                                _ => {}
-                            }
-                        }
-                    }
-                    Stmt::For(n, a, b, body) => {
-                        let a = self.expr(a, env)?.unsigned()?;
-                        let b = self.expr(b, env)?.unsigned()?;
-                        let c = cell(Value::U(a));
-                        env.insert(n.clone(), c.clone());
-                        for i in a..b {
-                            *c.borrow_mut() = Value::U(i);
-                            match self.block(body, env)? {
-                                Flow::Break => break,
-                                Flow::Return(v) => return Ok(Flow::Return(v)),
-                                _ => {}
-                            }
-                        }
-                        env.remove(n);
-                    }
-                    Stmt::Break(_) => return Ok(Flow::Break),
-                    Stmt::Continue(_) => return Ok(Flow::Continue),
-                    Stmt::Unsafe(b) | Stmt::Block(b) => match self.block(b, env)? {
-                        Flow::Next => {}
-                        f => return Ok(f),
-                    },
-                }
-            }
-            Ok(Flow::Next)
-        })();
-        for stmt in b.iter().rev() {
-            if let Stmt::Let { name, ty, .. } = stmt {
-                if !names.contains(name) {
-                    if let Some(p) = env.remove(name) {
-                        dispose_cell(&p, ty, self.mir);
-                    }
-                }
-            }
-        }
-        env.retain(|n, _| names.contains(n));
-        if result.is_ok() {
-            if let Some(error) = self.cleanup_errors.borrow_mut().pop() {
-                return Err(error);
-            }
-        }
-        result
     }
 }
 fn bits(v: &Value) -> Result<u64, String> {

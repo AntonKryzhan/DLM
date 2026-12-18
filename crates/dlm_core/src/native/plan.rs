@@ -84,27 +84,36 @@ impl Symbols {
 
 pub(super) struct ExecutionPlan {
     pub symbols: Symbols,
+    pub ordinary: Option<bridge::Bridge>,
     graphs: Result<BTreeMap<usize, Arc<Graph>>, Diagnostic>,
 }
 
 impl ExecutionPlan {
     pub fn new(m: &Mir) -> Self {
-        Self::prepare(m, Symbols::new(&m.unit))
+        let symbols = Symbols::new(&m.unit);
+        match bridge::lower(&m.unit) {
+            Ok(ordinary) => Self::prepare(m, symbols, ordinary),
+            Err(errors) => Self {
+                symbols,
+                ordinary: None,
+                graphs: Err(errors.into_iter().next().unwrap_or_else(|| error(1, "invalid ordinary bridge"))),
+            },
+        }
     }
 
-    pub fn prepare(m: &Mir, symbols: Symbols) -> Self {
+    pub fn prepare(m: &Mir, symbols: Symbols, ordinary: Option<bridge::Bridge>) -> Self {
         let graphs = m
             .unit
             .functions
             .iter()
             .enumerate()
-            .filter(|(_, f)| f.async_)
+            .filter(|(_, f)| f.body.is_some() || f.async_)
             .map(|(id, _)| {
                 let graph = async_core::lower(id, &m.unit, &symbols)?;
                 Ok((id, Arc::new(graph)))
             })
             .collect();
-        Self { symbols, graphs }
+        Self { symbols, ordinary, graphs }
     }
 
     pub fn verify(&self) -> Result<(), Diagnostic> {

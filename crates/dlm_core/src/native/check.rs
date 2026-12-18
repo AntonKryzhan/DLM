@@ -982,7 +982,7 @@ pub(super) fn check_prepared(mut unit: Unit) -> Result<(Mir, ExecutionPlan), Vec
         }
     }
     if errors.is_empty() {
-        let plan = ExecutionPlan::prepare(&mir, symbols);
+        let plan = ExecutionPlan::prepare(&mir, symbols, ordinary_ir);
         plan.verify().map_err(|d| vec![d])?;
         Ok((mir, plan))
     } else {

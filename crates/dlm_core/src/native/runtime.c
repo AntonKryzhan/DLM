@@ -42,11 +42,21 @@ _Static_assert(sizeof(dn_raw_fn_ptr)==8 && _Alignof(dn_raw_fn_ptr)==8,"native fu
 typedef struct dn_mem dn_mem;
 typedef volatile struct dn_boundary dn_boundary;
 struct dn_mem {dn_mem *prev,*next;dn_boundary *scope;size_t bytes,alignment;void *raw;void(*finalize)(void*);max_align_t align;};
-struct dn_boundary {jmp_buf *jump;dn_boundary *previous;dn_mem *allocations;void *foreign_marker;fenv_t fp;int fp_saved;};
+struct dn_boundary {const char *site;jmp_buf *jump;dn_boundary *previous;dn_mem *allocations;void *foreign_marker;fenv_t fp;int fp_saved;};
 static DN_TLS dn_boundary *dn_current;
 static DN_TLS void *dn_foreign_context;
 static DN_TLS void (*dn_foreign_unwind)(void*);
 static DN_TLS const char *dn_error;
+static DN_TLS const char *dn_error_site;
+/* A nested call may share the caller's boundary. Restore the previous site on
+   success. A non-local exit keeps the innermost site in dn_error_site. */
+#define DN_AT(location,...) ({ \
+ dn_boundary *dn_at_boundary=dn_current; \
+ const char *dn_at_previous=dn_at_boundary?dn_at_boundary->site:NULL; \
+ if(dn_at_boundary)dn_at_boundary->site=(location); \
+ __auto_type dn_at_result=(__VA_ARGS__); \
+ if(dn_at_boundary)dn_at_boundary->site=dn_at_previous; \
+ dn_at_result; })
 static DN_TLS uint64_t dn_allocations,dn_frees;
 static _Atomic uint64_t dn_live_allocations,dn_active_calls;
 static _Atomic unsigned dn_runtime_state=1;
@@ -79,7 +89,7 @@ static void dn_unlink(dn_mem *m){if(!m->scope)return;if(m->prev)m->prev->next=m-
 static void dn_link(dn_mem *m,dn_boundary *b){m->scope=b;m->prev=NULL;m->next=b?b->allocations:NULL;if(m->next)m->next->prev=m;if(b)b->allocations=m;}
 static void dn_boundary_end(dn_boundary *b,int failed){while(b->allocations){dn_mem *m=b->allocations;dn_unlink(m);if(failed){if(m->finalize)m->finalize(m+1);free(m->raw);dn_frees++;atomic_fetch_sub_explicit(&dn_live_allocations,1,memory_order_release);}else dn_link(m,b->previous);}dn_current=b->previous;if(b->fp_saved)fesetenv((const fenv_t*)(const void*)&b->fp);}
 static _Noreturn void dn_raise(void){if(dn_foreign_unwind)dn_foreign_unwind(dn_current?dn_current->foreign_marker:NULL);if(dn_current)longjmp(*dn_current->jump,1);fprintf(stderr,"DLM native error: %s\n",dn_error?dn_error:"unknown failure");abort();}
-static _Noreturn void dn_fail(const char *s){dn_error=s;dn_raise();}
+static _Noreturn void dn_fail(const char *s){dn_error_site=dn_current?dn_current->site:NULL;dn_error=s;dn_raise();}
 static size_t dn_size(size_t n,size_t s){if(s&&n>SIZE_MAX/s)dn_fail("allocation size overflow");return n*s;}
 static void *dn_allocate_aligned(size_t n,size_t a){if(a<_Alignof(dn_mem))a=_Alignof(dn_mem);if(n>SIZE_MAX-sizeof(dn_mem)-(a-1))dn_fail("allocation size overflow");void *raw=calloc(1,sizeof(dn_mem)+n+a-1);if(!raw)dn_fail("out of memory");uintptr_t p=((uintptr_t)raw+sizeof(dn_mem)+a-1)&~(uintptr_t)(a-1);dn_mem *m=(dn_mem*)p-1;m->raw=raw;m->bytes=n;m->alignment=a;dn_link(m,dn_current);dn_allocations++;atomic_fetch_add_explicit(&dn_live_allocations,1,memory_order_relaxed);return (void*)p;}
 static void *dn_allocate(size_t n){return dn_allocate_aligned(n,_Alignof(max_align_t));}

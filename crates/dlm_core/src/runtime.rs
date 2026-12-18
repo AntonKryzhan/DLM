@@ -33,13 +33,20 @@ fn small_nat_lists(element_bound: u64) -> Vec<RuntimeValue> {
     lists.into_iter().map(RuntimeValue::List).collect()
 }
 
+thread_local! {
+    static RUNTIME_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Run `f` on a dedicated thread with [`RUNTIME_STACK_BYTES`] of stack.
 fn on_runtime_thread<T: Send>(f: impl FnOnce() -> Result<T, Diagnostic> + Send) -> Result<T, Diagnostic> {
     std::thread::scope(|scope| {
         let spawned = std::thread::Builder::new()
             .name("dlm-runtime".to_string())
             .stack_size(RUNTIME_STACK_BYTES)
-            .spawn_scoped(scope, f);
+            .spawn_scoped(scope, move || {
+                RUNTIME_THREAD.set(true);
+                f()
+            });
         match spawned {
             Ok(handle) => match handle.join() {
                 Ok(result) => result,
@@ -282,9 +289,44 @@ impl Runtime {
     /// v0.80: execute the root module of a program. Imported modules only
     /// contribute declarations (fns, records, statements) to theories that
     /// extend them; their values and expressions are not executed.
-    pub(crate) fn call_native_ordinary(program:&crate::program::Program,theory:&str,name:&str,values:Vec<RuntimeValue>,line:usize)->Result<RuntimeValue,Diagnostic>{
-        let program=program.clone();let theory=theory.to_owned();let name=name.to_owned();
-        on_runtime_thread(move||{let mut runtime=Runtime::new();for dependency in program.dependencies(){for item in &dependency.items{if let ModuleItem::Theory(t)=item{runtime.declare_theory(t)?;}}}runtime.execute_module(program.root())?;runtime.apply_native_bridge(&theory,&name,values,line)})
+    pub(crate) fn call_native_ordinary(
+        cache: &mut Option<Box<Self>>,
+        program: &crate::program::Program,
+        theory: &str,
+        name: &str,
+        values: Vec<RuntimeValue>,
+        line: usize,
+    ) -> Result<RuntimeValue, Diagnostic> {
+        // Only pure, capture-free targets and pure initializers reach this path.
+        // Each VM owns its interpreter. Never share mutable globals between tasks.
+        let invoke = move || {
+            let marker = 0u8;
+            let mut runtime = match cache.take() {
+                Some(runtime) => runtime,
+                None => {
+                    let mut runtime = Box::new(Self::new());
+                    for dependency in program.dependencies() {
+                        for item in &dependency.items {
+                            if let ModuleItem::Theory(t) = item {
+                                runtime.declare_theory(t)?;
+                            }
+                        }
+                    }
+                    runtime.execute_module(program.root())?;
+                    runtime
+                }
+            };
+            runtime.stack_base = std::ptr::addr_of!(marker) as usize;
+            let result = runtime.apply_native_bridge(theory, name, values, line)?;
+            runtime.stack_base = 0;
+            *cache = Some(runtime);
+            Ok(result)
+        };
+        if RUNTIME_THREAD.get() {
+            invoke()
+        } else {
+            on_runtime_thread(invoke)
+        }
     }
     pub fn run_program(mut self, program: &crate::program::Program) -> Result<RunReport, Diagnostic> {
         let deterministic = self.deterministic_scheduler;
@@ -296,9 +338,9 @@ impl Runtime {
                     }
                 }
             }
-            let native = crate::native::check_program(program).map_err(|d| d.into_iter().next().unwrap())?;
-            let mut report = if native.unit.ordinary_program.is_some(){RunReport{module_name:program.root().name.clone(),theory_count:0,values_evaluated:0,output:vec![],main:None}}else{self.run_module_on_current_thread(program.root())?};
-            let mut vm = crate::native::vm::Vm::new(&native);
+            let native = crate::native::vm::SharedProgram::checked(program)?;
+            let mut report = if native.mir.unit.ordinary_program.is_some(){RunReport{module_name:program.root().name.clone(),theory_count:0,values_evaluated:0,output:vec![],main:None}}else{self.run_module_on_current_thread(program.root())?};
+            let mut vm = crate::native::vm::Vm::from_shared(&native);
             if deterministic { vm = vm.with_deterministic_scheduler(); }
             vm.run_diagnostic()?;
             report.output.extend(vm.output);
@@ -498,10 +540,10 @@ impl Runtime {
                     }
                 }
             }
-            let checked=crate::native::check_program(program).map_err(|d|d.into_iter().next().unwrap());
+            let checked=crate::native::vm::SharedProgram::checked(program);
             let result = checked.and_then(|native| {
-                let mut report=if native.unit.ordinary_program.is_some(){RunReport{module_name:program.root().name.clone(),theory_count:0,values_evaluated:0,output:vec![],main:None}}else{self.execute_module(program.root())?};
-                let mut vm = crate::native::vm::Vm::new(&native);
+                let mut report=if native.mir.unit.ordinary_program.is_some(){RunReport{module_name:program.root().name.clone(),theory_count:0,values_evaluated:0,output:vec![],main:None}}else{self.execute_module(program.root())?};
+                let mut vm = crate::native::vm::Vm::from_shared(&native);
                 if self.deterministic_scheduler { vm = vm.with_deterministic_scheduler(); }
                 let result = vm.run_diagnostic();
                 report.output.extend(vm.output);

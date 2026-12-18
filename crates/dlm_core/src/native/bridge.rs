@@ -9,18 +9,15 @@ use std::cell::RefCell;
 use std::fmt::Write;
 use std::rc::Rc;
 
-fn target<'a>(ir: &'a IrProgram, f: &Function) -> Option<(usize, &'a IrFunction)> {
-    let name = f.ordinary.as_ref()?;
-    let mut matches = ir
-        .functions
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| v.name == *name || v.symbol == *name);
-    let first = matches.next()?;
-    if matches.next().is_some() {
-        None
-    } else {
-        Some(first)
+pub(super) struct Bridge {
+    pub ir: IrProgram,
+    targets: BTreeMap<String, usize>,
+}
+
+impl Bridge {
+    fn target(&self, f: &Function) -> (usize, &IrFunction) {
+        let id = self.targets[&f.name];
+        (id, &self.ir.functions[id])
     }
 }
 fn record<'a>(ir: &'a IrProgram, t: &O) -> Option<&'a crate::compile::IrRecord> {
@@ -66,7 +63,7 @@ fn compatible(t: &Ty, o: &O, u: &Unit, ir: &IrProgram, input: bool) -> bool {
         _ => false,
     }
 }
-pub(super) fn lower(u: &Unit) -> Result<Option<IrProgram>, Vec<Diagnostic>> {
+pub(super) fn lower(u: &Unit) -> Result<Option<Bridge>, Vec<Diagnostic>> {
     if !u.functions.iter().any(|f| f.ordinary.is_some()) {
         return Ok(None);
     }
@@ -102,19 +99,28 @@ pub(super) fn lower(u: &Unit) -> Result<Option<IrProgram>, Vec<Diagnostic>> {
         )]);
     }
     let mut errors = vec![];
+    let mut names = BTreeMap::new();
+    for (id, function) in ir.functions.iter().enumerate() {
+        for key in [&function.name, &function.symbol] {
+            if !key.is_empty() {
+                let entry = names.entry(key.as_str()).or_insert(Some(id));
+                if *entry != Some(id) {
+                    *entry = None;
+                }
+            }
+        }
+    }
+    let mut targets = BTreeMap::new();
     for f in u.functions.iter().filter(|f| f.ordinary.is_some()) {
-        let Some((_, old)) = target(&ir, f) else {
-            errors.push(error(
-                f.line,
-                "ordinary bridge target is missing or ambiguous",
-            ));
+        let fail = |message: &str| error(f.line, message).in_source(&f.source);
+        let name = f.ordinary.as_deref().unwrap();
+        let Some(&Some(id)) = names.get(name) else {
+            errors.push(fail("ordinary bridge target is missing or ambiguous"));
             continue;
         };
-        if old.captures != 0 || !old.effects.is_empty() {
-            errors.push(error(
-                f.line,
-                "ordinary bridge target must be a pure function without captures",
-            ));
+        let old = &ir.functions[id];
+        if old.captures != 0 || !old.effects.is_empty() || old.name.rsplit_once('.').is_none() {
+            errors.push(fail("ordinary bridge target must be a pure function without captures"));
             continue;
         }
         let valid = f.body.is_none()
@@ -129,11 +135,13 @@ pub(super) fn lower(u: &Unit) -> Result<Option<IrProgram>, Vec<Diagnostic>> {
                 .as_ref()
                 .is_some_and(|q| compatible(&f.ret, q, u, &ir, false));
         if !valid {
-            errors.push(error(f.line,"incompatible ordinary bridge value types; owned input containers require a shared reference"));
+            errors.push(fail("incompatible ordinary bridge value types; owned input containers require a shared reference"));
+        } else {
+            targets.insert(f.name.clone(), id);
         }
     }
     if errors.is_empty() {
-        Ok(Some(ir))
+        Ok(Some(Bridge { ir, targets }))
     } else {
         Err(errors)
     }
@@ -279,11 +287,12 @@ static DV *dn_bridge_text(const uint8_t *p,size_t n){
  for(size_t i=0;i<n;){uint32_t c=p[i++];size_t k=0;uint32_t min=0;if(c<128)continue;
  if(c>=0xc2&&c<=0xdf){c&=31;k=1;min=128;}else if(c>=0xe0&&c<=0xef){c&=15;k=2;min=2048;}else if(c>=0xf0&&c<=0xf4){c&=7;k=3;min=65536;}else dn_fail("ordinary bridge invalid UTF-8");
  if(k>n-i)dn_fail("ordinary bridge invalid UTF-8");while(k--){if((p[i]&0xc0)!=0x80)dn_fail("ordinary bridge invalid UTF-8");c=(c<<6)|(p[i++]&63);}if(c<min||c>0x10ffff||(c>=0xd800&&c<=0xdfff))dn_fail("ordinary bridge invalid UTF-8");
- }return dv_text((const char*)p,n);
+ }return dv_text(n?(const char*)p:"",n);
 }
 "#;
-pub(super) fn c_body(u: &Unit, ir: &IrProgram, f: &Function) -> String {
-    let (id, old) = target(ir, f).unwrap();
+pub(super) fn c_body(u: &Unit, bridge: &Bridge, f: &Function) -> String {
+    let (id, old) = bridge.target(f);
+    let ir = &bridge.ir;
     let mut cv=Convert{u,ir,code:String::from("dn_ui_guard guard;dn_ui_begin(&guard);dv_region region;dv_region_enter(&region);memset(G,0,sizeof G);dlm_program();\n"),serial:0};
     let mut args = vec![];
     for ((n, t), q) in f.params.iter().zip(&old.param_types) {
@@ -323,37 +332,36 @@ fn pack(v: &V, t: &Ty, o: &O, u: &Unit, ir: &IrProgram) -> Result<R, String> {
         (V::Bool(v), _, O::Bool) => R::Bool(*v),
         (V::Text(v), _, O::Text) => R::Text(v.clone()),
         (V::Seq(_) | V::Slice(..), _, O::Text | O::FloatVec | O::NatVec) => {
-            let items = sequence(v)?;
+            let values = match v {
+                V::Seq(p) | V::Slice(p, ..) => p.borrow(),
+                _ => unreachable!(),
+            };
+            let items = if let V::Slice(_, start, len) = v {
+                values.get(*start..).and_then(|s| s.get(..*len))
+                    .ok_or("ordinary bridge slice bounds")?
+            } else {
+                &values[..]
+            };
+            if matches!(t, Ty::Array(_, len) if *len != items.len()) {
+                return Err("ordinary bridge array length".into());
+            }
             match o {
                 O::Text => {
-                    let bytes = items
-                        .iter()
-                        .map(|v| match v {
-                            V::U(n) => Ok(*n as u8),
-                            _ => Err("bridge byte type"),
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
+                    let bytes = items.iter().map(|v| match *v.borrow() {
+                        V::U(n) => u8::try_from(n).map_err(|_| "ordinary bridge numeric narrowing"),
+                        _ => Err("bridge byte type"),
+                    }).collect::<Result<Vec<_>, _>>()?;
                     R::Text(String::from_utf8(bytes).map_err(|_| "ordinary bridge invalid UTF-8")?)
                 }
-                O::FloatVec => R::FloatVec(
-                    items
-                        .iter()
-                        .map(|v| match v {
-                            V::F(n) => Ok(n.to_bits()),
-                            V::F32(n) => Ok((f32::from_bits(*n) as f64).to_bits()),
-                            _ => Err("bridge float type"),
-                        })
-                        .collect::<Result<_, _>>()?,
-                ),
-                _ => R::NatVec(
-                    items
-                        .iter()
-                        .map(|v| match v {
-                            V::U(n) => Ok(*n as u128),
-                            _ => Err("bridge Nat type"),
-                        })
-                        .collect::<Result<_, _>>()?,
-                ),
+                O::FloatVec => R::FloatVec(items.iter().map(|v| match *v.borrow() {
+                    V::F(n) => Ok(n.to_bits()),
+                    V::F32(n) => Ok((f32::from_bits(n) as f64).to_bits()),
+                    _ => Err("bridge float type"),
+                }).collect::<Result<_, _>>()?),
+                _ => R::NatVec(items.iter().map(|v| match *v.borrow() {
+                    V::U(n) => Ok(n as u128),
+                    _ => Err("bridge Nat type"),
+                }).collect::<Result<_, _>>()?),
             }
         }
         (V::Record(values), Ty::Record(n), _) => {
@@ -372,16 +380,6 @@ fn pack(v: &V, t: &Ty, o: &O, u: &Unit, ir: &IrProgram) -> Result<R, String> {
         }
         _ => return Err("ordinary bridge input representation".into()),
     })
-}
-fn sequence(v: &V) -> Result<Vec<V>, String> {
-    match v {
-        V::Seq(p) => Ok(p.borrow().iter().map(|p| p.borrow().clone()).collect()),
-        V::Slice(p, a, n) => Ok(p.borrow()[*a..*a + *n]
-            .iter()
-            .map(|p| p.borrow().clone())
-            .collect()),
-        _ => Err("bridge sequence".into()),
-    }
 }
 fn unpack(v: R, t: &Ty, o: &O, u: &Unit, ir: &IrProgram) -> Result<V, String> {
     let narrow = || "ordinary bridge numeric narrowing".to_string();
@@ -403,6 +401,16 @@ fn unpack(v: R, t: &Ty, o: &O, u: &Unit, ir: &IrProgram) -> Result<V, String> {
         (R::Float(n), _, _) => V::F(f64::from_bits(n)),
         (R::Bool(b), _, _) => V::Bool(b),
         (v, Ty::Buffer(q) | Ty::Array(q, _), _) => {
+            // Check shape before element conversion, in the same order as generated C.
+            let len = match &v {
+                R::Text(s) => s.len(),
+                R::FloatVec(a) => a.len(),
+                R::NatVec(a) => a.len(),
+                _ => return Err("bridge sequence result".into()),
+            };
+            if matches!(t, Ty::Array(_, n) if *n != len) {
+                return Err("ordinary bridge array length".into());
+            }
             let items = match v {
                 R::Text(s) => s.bytes().map(|n| V::U(n as u64)).collect::<Vec<_>>(),
                 R::FloatVec(a) => a
@@ -421,9 +429,6 @@ fn unpack(v: R, t: &Ty, o: &O, u: &Unit, ir: &IrProgram) -> Result<V, String> {
                     .collect::<Result<_, _>>()?,
                 _ => return Err("bridge sequence result".into()),
             };
-            if matches!(t,Ty::Array(_,n) if *n!=items.len()) {
-                return Err("ordinary bridge array length".into());
-            }
             V::Seq(Rc::new(RefCell::new(
                 items
                     .into_iter()
@@ -450,21 +455,21 @@ fn unpack(v: R, t: &Ty, o: &O, u: &Unit, ir: &IrProgram) -> Result<V, String> {
     })
 }
 pub(super) fn call(vm: &mut vm::Vm<'_>, f: &Function, args: Vec<V>) -> Result<V, String> {
-    let ir = lower(&vm.mir.unit)
-        .map_err(|d| d[0].message.clone())?
-        .unwrap();
-    let (_, old) = target(&ir, f).unwrap();
+    let bridge = vm.plan.ordinary.as_ref().ok_or("missing checked ordinary program")?;
+    let (_, old) = bridge.target(f);
+    let ir = &bridge.ir;
     let values = args
         .iter()
         .zip(&f.params)
         .zip(&old.param_types)
-        .map(|((v, (_, t)), q)| pack(v, t, q, &vm.mir.unit, &ir))
+        .map(|((v, (_, t)), q)| pack(v, t, q, &vm.mir.unit, ir))
         .collect::<Result<_, _>>()?;
     let name = old
         .name
         .rsplit_once('.')
         .ok_or("ordinary target requires Theory.function")?;
     let result = crate::runtime::Runtime::call_native_ordinary(
+        &mut vm.ordinary,
         vm.mir.unit.ordinary_program.as_ref().unwrap(),
         name.0,
         name.1,
@@ -472,5 +477,5 @@ pub(super) fn call(vm: &mut vm::Vm<'_>, f: &Function, args: Vec<V>) -> Result<V,
         f.line,
     )
     .map_err(|e| e.message)?;
-    unpack(result, &f.ret, old.ret.as_ref().unwrap(), &vm.mir.unit, &ir)
+    unpack(result, &f.ret, old.ret.as_ref().unwrap(), &vm.mir.unit, ir)
 }

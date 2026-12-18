@@ -399,6 +399,40 @@ REVIEWED_RESOLVED_GENERICS_UPDATES = {
 }
 
 
+REVIEWED_SYNC_CFG_UPDATES = {
+    "crates/dlm_core/src/native/bridge.rs": (
+        "f4942f886cbcbd3d89d6f9a8cf994bd9c7ca8f5ec364bae1f06ae3838429d0cd",
+        "a946864041f688f6f29a3f6731d39b99eb67498b149f84dbd0475542b7874d22",
+        "Resolve pure ordinary targets once and check array shape before scalar narrowing in both execution paths.",
+    ),
+    "crates/dlm_core/src/native/check.rs": (
+        REVIEWED_ASYNC_CFG_UPDATES["crates/dlm_core/src/native/check.rs"][0],
+        "5f69898fbfbbd873d5f328be47e01aaf5c01a97c8f017cb9da653d99754e4bdd",
+        "Forward the already checked ordinary module into the verified execution plan.",
+    ),
+    "crates/dlm_core/src/native/emit.rs": (
+        REVIEWED_ASYNC_CFG_UPDATES["crates/dlm_core/src/native/emit.rs"][0],
+        "f3dc6946ac8695590897d77a5c484b53503bfd80d3c0aa34a3727992e87cdf98",
+        "Emit typed synchronous regions with the existing scoped cleanup, loop vectorization and ABI wrappers.",
+    ),
+    "crates/dlm_core/src/native/runtime.c": (
+        REVIEWED_NATIVE_BOUNDARY_UPDATES["crates/dlm_core/src/native/runtime.c"][0],
+        "f150be50d37cc9fa29547b5432ae51efef846663b62f3a01c146d43f68f6bda2",
+        "Keep the current source location in the private failure boundary. Preserve exported error strings and ABI.",
+    ),
+    "crates/dlm_core/src/native/vm.rs": (
+        REVIEWED_ASYNC_CFG_UPDATES["crates/dlm_core/src/native/vm.rs"][0],
+        "5f05c8ce886e7da2bed15787897c92637829c4b18ec675bc3b98b68686e05466",
+        "Execute synchronous functions on verified control flow while retaining local cells and reverse destruction.",
+    ),
+    "crates/dlm_core/src/runtime.rs": (
+        REVIEWED_ASYNC_CFG_UPDATES["crates/dlm_core/src/runtime.rs"][0],
+        "717b72fdeef4e01b2ace8cd6b2a580c13453fcdf3e40b0f3fea8af963baa21ec",
+        "Reuse the checked plan and per-VM pure interpreter on the runtime stack for repeated bridge calls.",
+    ),
+}
+
+
 # The ordering is deliberate: historical reasons remain stable, including
 # entries whose successor is also explicitly reviewed.
 REVIEWED_UPDATE_GROUPS = (
@@ -415,6 +449,7 @@ REVIEWED_UPDATE_GROUPS = (
     (REVIEWED_NATIVE_BOUNDARY_UPDATES, None),
     (REVIEWED_ASYNC_CFG_UPDATES, None),
     (REVIEWED_RESOLVED_GENERICS_UPDATES, None),
+    (REVIEWED_SYNC_CFG_UPDATES, None),
 )
 
 

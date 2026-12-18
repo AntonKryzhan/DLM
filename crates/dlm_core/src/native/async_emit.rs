@@ -89,7 +89,7 @@ fn async_functions(m: &Mir, plan: &ExecutionPlan) -> String {
             temp: 0,
             locals: Vec::new(),
             guards: Vec::new(),
-            owned_params: BTreeSet::new(),
+            params: BTreeMap::new(),
             loops: Vec::new(),
             frame: true,
             vector_loop: false,
@@ -119,8 +119,11 @@ fn async_functions(m: &Mir, plan: &ExecutionPlan) -> String {
                     };
                     writeln!(out,"{c} next={value};{drop}frame->{}=next;frame->active[{id}]=true;{retain}frame->pc={};continue;",slot.name,pc+1).unwrap();
                 }
+                Node::Discard(value) => {
+                    writeln!(out, "(void)({});frame->pc={};continue;", e.expr(value), pc + 1).unwrap();
+                }
                 Node::Set(a, b) => {
-                    out.push_str(&e.stmt(&Stmt::Set(a.clone(), b.clone())));
+                    out.push_str(&e.assignment(a, b));
                     writeln!(out, "frame->pc={};continue;", pc + 1).unwrap();
                 }
                 Node::Drop(ids) => {
