@@ -95,7 +95,7 @@ fn concurrency_helpers(m: &Mir) -> String {
         let Ty::Task(t)=t else {continue};
         let c=c_type(t);
         let adopt=if check::owned(t,&m.unit.records) {format!("{}(&value);",adopt_name(t))}else{String::new()};
-        writeln!(out,"static {c} dn_join_{}(dn_task*t){{unsigned status=dn_task_wait(t,UINT32_MAX);if(status!=2){{dn_drop_task_{}(&t);dn_fail(status==3?\"task cancelled\":status==5?\"executor queue full or closed\":\"task failed\");}}{c} value=*({c}*)t->result;memset(t->result,0,sizeof value);{adopt}dn_drop_task_{}(&t);return value;}}",key(t),key(t),key(t)).unwrap();
+        writeln!(out,"static {c} dn_join_{}(dn_task*t){{unsigned status=dn_task_wait(t,UINT32_MAX);if(status!=2){{const char*reason=dnc_task_error(t,status);dn_drop_task_{}(&t);dn_fail(reason);}}{c} value=*({c}*)t->result;memset(t->result,0,sizeof value);{adopt}dn_drop_task_{}(&t);return value;}}",key(t),key(t),key(t)).unwrap();
     }
     for f in &m.unit.functions {
         if f.async_||f.body.is_none()||f.unsafe_||!f.guarantees.contains("ThreadSafe")||!f.params.iter().all(|(_,t)|check::sendable(t,&m.unit.records))||!check::sendable(&f.ret,&m.unit.records){continue;}
@@ -756,6 +756,7 @@ fn affinity_helper(t: &Ty, records: &[Record]) -> String {
 }
 struct Emitter<'a> {
     mir: &'a Mir,
+    plan: &'a ExecutionPlan,
     temp: usize,
     locals: Vec<Vec<(String, Ty)>>,
     guards: Vec<Option<String>>,
@@ -1060,8 +1061,8 @@ impl Emitter<'_> {
     }
     fn call(&mut self, n: &str, types: &[Ty], args: &[Expr], ret: &Ty) -> String {
         let c = c_type(ret);
-        let declared = self.mir.unit.shadows_intrinsic(n);
-        if !declared
+        let target = self.plan.symbols.resolve(n, args);
+        if target == Target::Intrinsic
             && n == "array"
             && args.len() >= 32
             && matches!(ret, Ty::Array(item, _) if matches!(item.as_ref(), Ty::Scalar(_)))
@@ -1079,11 +1080,11 @@ impl Emitter<'_> {
             table.push_str("\n}}; dn_literal; })");
             return table;
         }
-        if !declared && matches!(n,"mutex_with"|"rw_read"|"rw_write") {
+        if target == Target::Lock {
             let Op::Name(name)=&args[1].op else{unreachable!()};let(mut prefix,mut values)=self.seq(&args[..1]);let(more,rest)=self.seq(&args[2..]);prefix.push_str(&more);values.extend(rest);
             return format!("({{ {prefix}dn_shared_call_{name}({}); }})",values.join(","));
         }
-        if !declared && matches!(n, "parallel_for" | "parallel_map") {
+        if target == Target::Parallel {
             let Op::Name(name) = &args[4].op else { unreachable!() };
             let (mut prefix, mut values) = self.seq(&args[..4]);
             let (more, captures) = self.seq(&args[5..]);
@@ -1091,17 +1092,17 @@ impl Emitter<'_> {
             values.extend(captures);
             return format!("({{ {prefix}dn_{n}_{name}({}); }})", values.join(","));
         }
-        if !declared && n=="spawn_blocking" {let Op::Name(name)=&args[0].op else{unreachable!()};let(prefix,values)=self.seq(&args[1..]);return format!("({{ {prefix}dn_spawn_blocking_{name}({}); }})",values.join(","));}
-        if !declared && n == "spawn" && matches!(args[1].ty(),Ty::Future(_)) {
+        if target == Target::Blocking {let Op::Name(name)=&args[0].op else{unreachable!()};let(prefix,values)=self.seq(&args[1..]);return format!("({{ {prefix}dn_spawn_blocking_{name}({}); }})",values.join(","));}
+        if target == Target::SpawnFuture {
             let (prefix, values)=self.seq(args);return format!("({{ {prefix}dn_spawn_future(*{},{}); }})",values[0],values[1]);
         }
-        if !declared && n == "spawn" {
+        if target == Target::Spawn {
             let Op::Name(name)=&args[1].op else {unreachable!()};
             let (mut prefix, mut values)=self.seq(&args[..1]);
             let (more, rest)=self.seq(&args[2..]);prefix.push_str(&more);values.extend(rest);
             return format!("({{ {prefix}dn_spawn_{name}({}); }})",values.join(","));
         }
-        if n == "call_trusted" {
+        if target == Target::Trusted {
             let (mut prefix, values) = self.seq(&args[1..]);
             let target = &values[0];
             let callable = if *args[1].ty() == Ty::RawFnPtr {
@@ -1117,7 +1118,7 @@ impl Emitter<'_> {
                 format!("({{ {prefix}{c} dn_callback_result={call};dn_fp_default();dn_callback_result; }})")
             };
         }
-        if n == "resource" {
+        if target == Target::Intrinsic && n == "resource" {
             let tmp = self.tmp();
             let value = self.expr(&args[0]);
             return format!(
@@ -1126,20 +1127,14 @@ impl Emitter<'_> {
                 key(ret)
             );
         }
-        if (!declared && matches!(n, "cast" | "cast_exact")) || Scalar::parse(n).is_some() {
+        if (target == Target::Intrinsic && matches!(n, "cast" | "cast_exact")) || Scalar::parse(n).is_some() {
             return self.conversion(&args[0], ret, n == "cast_exact");
         }
-        if n == "fn_ptr" {
+        if target == Target::FnPtr {
             let Op::Name(name) = &args[0].op else {
                 unreachable!()
             };
-            let f = self
-                .mir
-                .unit
-                .functions
-                .iter()
-                .find(|f| f.name == *name)
-                .unwrap();
+            let f = self.plan.function(self.mir, name).unwrap();
             return if let Some(s) = &f.export {
                 s.clone()
             } else if f.library.is_some() {
@@ -1164,7 +1159,8 @@ impl Emitter<'_> {
             };
             (format!("{b}.data"), len)
         };
-        let body = if let Some(f) = self.mir.unit.functions.iter().find(|f| f.name == n) {
+        let body = if let Target::Function(id) = target {
+            let f = &self.mir.unit.functions[id];
             let call = format!(
                 "{}({})",
                 if f.library.is_some() {
@@ -1183,7 +1179,7 @@ impl Emitter<'_> {
             } else {
                 call
             }
-        } else if self.mir.unit.records.iter().any(|r| r.name == n) {
+        } else if matches!(target, Target::Record(_)) {
             format!("(({c}){{{}}})", v.join(","))
         } else {
             match n{
@@ -1494,6 +1490,12 @@ fn abi_signature(f: &Function, name: &str) -> String {
 /// Full translation unit. Numeric values stay unboxed. The optional window
 /// adapter reuses the existing GUI runtime; instances own their application data.
 pub fn emit(m: &Mir, executable: bool) -> String {
+    let plan = ExecutionPlan::new(m);
+    plan.verify().expect("checked native control flow");
+    emit_prepared(m, &plan, executable)
+}
+
+pub(super) fn emit_prepared(m: &Mir, plan: &ExecutionPlan, executable: bool) -> String {
     let gui = all_types(m).contains(&Ty::Window);
     let os = m.unit.functions.iter().any(|f| f.library.as_deref() == Some("dlm.os.v1"));
     let http = m.unit.functions.iter().any(|f| f.library.as_deref() == Some("dlm.http.v1"));
@@ -1641,7 +1643,7 @@ pub fn emit(m: &Mir, executable: bool) -> String {
     out.push_str(&concurrency_helpers(m));
     out.push_str(&parallel_helpers(m, &all));
     out.push_str(&shared_helpers(m));
-    out.push_str(&async_functions(m));
+    out.push_str(&async_functions(m, plan));
     for f in m
         .unit
         .functions
@@ -1656,6 +1658,7 @@ pub fn emit(m: &Mir, executable: bool) -> String {
             .collect();
         let mut e = Emitter {
             mir: m,
+            plan,
             temp: 0,
             locals: vec![f.params.clone()],
             guards: vec![None],

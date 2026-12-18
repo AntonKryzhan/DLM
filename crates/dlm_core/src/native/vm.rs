@@ -3,6 +3,7 @@
 use super::*;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 #[cfg_attr(unix, link(name = "m"))]
 unsafe extern "C" {
@@ -30,7 +31,7 @@ pub struct ResourceObject {
     value: RefCell<Option<Cell>>,
     ty: Ty,
     finalizer: String,
-    mir: Rc<Mir>,
+    program: Arc<SharedProgram>,
     errors: Rc<RefCell<Vec<String>>>,
 }
 impl std::fmt::Debug for ResourceObject {
@@ -44,12 +45,11 @@ impl std::fmt::Debug for ResourceObject {
 impl Drop for ResourceObject {
     fn drop(&mut self) {
         if let Some(payload) = self.value.get_mut().take() {
-            let mut vm = Vm::new(&self.mir).with_step_limit(1_000_000);
-            vm.owned_mir = Some(self.mir.clone());
+            let mut vm = Vm::from_shared(&self.program).with_step_limit(1_000_000);
             if let Err(error) = vm.call(&self.finalizer, vec![Value::Ref(payload.clone())]) {
                 self.errors.borrow_mut().push(error);
             }
-            dispose_cell(&payload, &self.ty, &self.mir);
+            dispose_cell(&payload, &self.ty, &self.program.mir);
         }
     }
 }
@@ -149,9 +149,16 @@ enum Flow {
     Break,
     Continue,
 }
+pub(super) struct SharedProgram {
+    pub mir: Mir,
+    pub plan: Arc<ExecutionPlan>,
+}
+
 pub struct Vm<'a> {
     pub(super) mir: &'a Mir,
-    owned_mir: Option<Rc<Mir>>,
+    pub(super) plan: Arc<ExecutionPlan>,
+    shared: Option<Arc<SharedProgram>>,
+    pub(super) failure: Option<Arc<Diagnostic>>,
     cleanup_errors: Rc<RefCell<Vec<String>>>,
     pub output: Vec<String>,
     pub(super) steps: u64,
@@ -165,9 +172,26 @@ pub struct Vm<'a> {
 }
 impl<'a> Vm<'a> {
     pub fn new(mir: &'a Mir) -> Self {
+        Self::with_plan(mir, Arc::new(ExecutionPlan::new(mir)), None)
+    }
+
+    pub(super) fn from_shared(program: &'a Arc<SharedProgram>) -> Self {
+        Self::with_plan(&program.mir, program.plan.clone(), Some(program.clone()))
+    }
+
+    pub(super) fn share(&mut self) -> Arc<SharedProgram> {
+        self.shared.get_or_insert_with(|| Arc::new(SharedProgram {
+            mir: self.mir.clone(),
+            plan: self.plan.clone(),
+        })).clone()
+    }
+
+    fn with_plan(mir: &'a Mir, plan: Arc<ExecutionPlan>, shared: Option<Arc<SharedProgram>>) -> Self {
         Self {
             mir,
-            owned_mir: None,
+            plan,
+            shared,
+            failure: None,
             cleanup_errors: Rc::new(RefCell::new(Vec::new())),
             output: vec![],
             steps: 0,
@@ -225,11 +249,7 @@ impl<'a> Vm<'a> {
                 Value::Slice(Rc::new(RefCell::new(vec![])), 0, 0)
             }
             Ty::Record(n) => Value::Record(
-                self.mir
-                    .unit
-                    .records
-                    .iter()
-                    .find(|r| r.name == *n)
+                self.plan.record(self.mir, n)
                     .unwrap()
                     .fields
                     .iter()
@@ -247,24 +267,25 @@ impl<'a> Vm<'a> {
         }
     }
     pub fn call(&mut self, name: &str, args: Vec<Value>) -> Result<Value, String> {
+        let f = self.plan.function(self.mir, name)
+            .ok_or_else(|| format!("unknown native function {name}"))?;
+        self.call_function(f, args)
+    }
+    fn call_function(&mut self, f: &Function, args: Vec<Value>) -> Result<Value, String> {
         self.step()?;
         if self.depth >= 1024 {
             return Err("native interpreter call depth exceeded".into());
         }
-        let f = self
-            .mir
-            .unit
-            .functions
-            .iter()
-            .find(|f| f.name == name)
-            .ok_or_else(|| format!("unknown native function {name}"))?
-            .clone();
+        let name = &f.name;
         if f.params.len() != args.len() {
             return Err("native argument arity mismatch".into());
         }
-        if f.async_ {return Ok(Value::Future(super::async_vm::Future::function(self.mir.clone(),&f,args)?));}
+        if f.async_ {
+            self.plan.verify().map_err(|d| d.message)?;
+            return Ok(Value::Future(super::async_vm::Future::function(self.share(), f, args)?));
+        }
         if f.ordinary.is_some() {
-            return super::bridge::call(self, &f, args);
+            return super::bridge::call(self, f, args);
         }
         let body = f.body.as_ref().ok_or_else(|| {
             format!("foreign function {name} requires a native host; use dlm build")
@@ -295,8 +316,14 @@ impl<'a> Vm<'a> {
             _ => Err("missing native return".into()),
         }
     }
+    pub(crate) fn run_diagnostic(&mut self) -> Result<(), Diagnostic> {
+        self.run().map_err(|message| {
+            self.failure.take().map(|d| (*d).clone()).unwrap_or_else(|| error(1, message))
+        })
+    }
     pub fn run(&mut self) -> Result<(), String> {
-        if self.mir.unit.functions.iter().any(|f| f.name == "main") {
+        self.failure = None;
+        if self.plan.function(self.mir, "main").is_some() {
             let value=self.call("main", vec![])?;
             let value=if let Value::Future(future)=value {super::concurrent::block_on(self,future)?} else {value};
             if let Value::I(code)=value {
@@ -308,7 +335,7 @@ impl<'a> Vm<'a> {
     pub(super) fn copy_value(&self, v: &Value, t: &Ty) -> Value {
         match (v, t) {
             (Value::Record(fields), Ty::Record(n)) => {
-                let r = self.mir.unit.records.iter().find(|r| r.name == *n).unwrap();
+                let r = self.plan.record(self.mir, n).unwrap();
                 Value::Record(
                     r.fields
                         .iter()
@@ -493,8 +520,8 @@ impl<'a> Vm<'a> {
                 self.simd(*op, types, args, values, e.ty())
             }
             Op::Call(n, types, args) => {
-                let declared = self.mir.unit.shadows_intrinsic(n);
-                if n == "call_trusted" {
+                let target = self.plan.symbols.resolve(n, args);
+                if target == Target::Trusted {
                     let target = self.expr(&args[1], env)?;
                     let Value::Function(name) = target else {
                         return Err("foreign callback address requires a native host".into());
@@ -505,12 +532,12 @@ impl<'a> Vm<'a> {
                     }
                     return self.call(&name, values);
                 }
-                if !declared && matches!(n.as_str(),"mutex_with"|"rw_read"|"rw_write") {
+                if target == Target::Lock {
                     let Value::Ref(handle)=self.expr(&args[0],env)? else {unreachable!()};let Value::Shared(shared)=handle.borrow().clone() else{unreachable!()};
                     let Op::Name(name)=&args[1].op else{unreachable!()};let mut values=Vec::new();for arg in &args[2..]{values.push(self.expr(arg,env)?);}
                     return shared.call(self,name,values,n!="rw_read");
                 }
-                if !declared && matches!(n.as_str(), "parallel_for" | "parallel_map") {
+                if target == Target::Parallel {
                     let Value::Ref(pool) = self.expr(&args[0], env)? else { unreachable!() };
                     let Value::Executor(pool) = pool.borrow().clone() else { return Err("closed executor".into()) };
                     let mut bounds = [0; 3];
@@ -523,24 +550,24 @@ impl<'a> Vm<'a> {
                     for arg in &args[5..] { captures.push(self.expr(arg, env)?); }
                     return super::concurrent::parallel(self, &pool, name, bounds, captures, n == "parallel_map");
                 }
-                if !declared && n=="spawn_blocking" {
+                if target == Target::Blocking {
                     let Op::Name(name)=&args[0].op else{unreachable!()};let mut values=Vec::new();for arg in &args[1..]{values.push(super::concurrent::Wire::take(self.expr(arg,env)?)?);}
                     let pool=self.task_pool.as_ref().ok_or("blocking task requires an async scope")?.clone();
-                    return Ok(Value::Task(pool.spawn_blocking(self.mir.clone(),name.clone(),values,self.limit,self.task_output.get_or_insert_with(Default::default).clone())?));
+                    return Ok(Value::Task(pool.spawn_blocking(self.share(),name.clone(),values,self.limit,self.task_output.get_or_insert_with(Default::default).clone())?));
                 }
-                if !declared && n == "spawn" {
+                if matches!(target, Target::Spawn | Target::SpawnFuture) {
                     let Value::Ref(pool)=self.expr(&args[0],env)? else {unreachable!()};
                     let Value::Executor(pool)=pool.borrow().clone() else {return Err("closed executor".into())};
-                    if matches!(args[1].ty(),Ty::Future(_)) {
+                    if target == Target::SpawnFuture {
                         let Value::Future(future)=self.expr(&args[1],env)? else {unreachable!()};
                         return Ok(Value::Task(pool.pool.spawn_future(future,self.limit,self.task_output.get_or_insert_with(Default::default).clone())));
                     }
                     let Op::Name(name)=&args[1].op else {unreachable!()};
                     let mut values=Vec::new();
                     for arg in &args[2..] { values.push(super::concurrent::Wire::take(self.expr(arg,env)?)?); }
-                    return Ok(Value::Task(pool.spawn(self.mir.clone(),name.clone(),values,self.limit,self.task_output.get_or_insert_with(Default::default).clone())));
+                    return Ok(Value::Task(pool.spawn(self.share(),name.clone(),values,self.limit,self.task_output.get_or_insert_with(Default::default).clone())));
                 }
-                if n == "fn_ptr" {
+                if target == Target::FnPtr {
                     let Op::Name(n) = &args[0].op else {
                         unreachable!()
                     };
@@ -550,7 +577,14 @@ impl<'a> Vm<'a> {
                 for a in args {
                     values.push(self.expr(a, env)?);
                 }
-                self.intrinsic(n, types, values, e.ty(), args)
+                match target {
+                    Target::Function(id) => self.call_function(&self.mir.unit.functions[id], values),
+                    Target::Record(id) => Ok(Value::Record(
+                        self.mir.unit.records[id].fields.iter().zip(values)
+                            .map(|((n, _), v)| (n.clone(), cell(v))).collect(),
+                    )),
+                    _ => self.intrinsic(n, types, values, e.ty(), args),
+                }
             }
             Op::Invoke(f, args) => {
                 let Value::Function(n) = self.expr(f, env)? else {
@@ -572,18 +606,6 @@ impl<'a> Vm<'a> {
         ret: &Ty,
         args: &[Expr],
     ) -> Result<Value, String> {
-        if self.mir.unit.functions.iter().any(|f| f.name == n) {
-            return self.call(n, v);
-        }
-        if let Some(r) = self.mir.unit.records.iter().find(|r| r.name == n) {
-            return Ok(Value::Record(
-                r.fields
-                    .iter()
-                    .zip(v)
-                    .map(|((n, _), v)| (n.clone(), cell(v)))
-                    .collect(),
-            ));
-        }
         if n == "cast_exact" {
             return cast_exact(&v[0], args[0].ty().scalar().unwrap(), ret.scalar().unwrap());
         }
@@ -613,15 +635,11 @@ impl<'a> Vm<'a> {
                 let Ty::Resource(ty, finalizer) = ret else {
                     unreachable!()
                 };
-                let mir = self
-                    .owned_mir
-                    .get_or_insert_with(|| Rc::new(self.mir.clone()))
-                    .clone();
                 Ok(Value::Resource(Rc::new(ResourceObject {
                     value: RefCell::new(Some(cell(v.into_iter().next().unwrap()))),
                     ty: (**ty).clone(),
                     finalizer: finalizer.clone(),
-                    mir,
+                    program: self.share(),
                     errors: self.cleanup_errors.clone(),
                 })))
             }

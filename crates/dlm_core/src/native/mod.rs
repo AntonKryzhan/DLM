@@ -7,6 +7,8 @@ pub mod check;
 mod atomic_vm;
 mod concurrent;
 mod async_core;
+mod plan;
+use plan::{ExecutionPlan, Symbols, Target};
 mod async_vm;
 pub mod emit;
 pub mod syntax;
@@ -267,10 +269,6 @@ impl Unit {
     pub fn is_empty(&self) -> bool {
         self.records.is_empty() && self.functions.is_empty()
     }
-    pub(super) fn shadows_intrinsic(&self, name: &str) -> bool {
-        check::contextual_builtin(name) && (self.functions.iter().any(|f| f.name == name)
-            || self.records.iter().any(|r| r.name == name))
-    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
@@ -395,6 +393,7 @@ impl Mir {
     }
     pub fn render(&self) -> String {
         let mut s = String::from("native MIR (x86-64, explicit scalar/layout/ownership)\n");
+        let plan = ExecutionPlan::new(self);
         for f in &self.unit.functions {
             s.push_str(&format!(
                 "  {}({}) -> {} {:?}\n",
@@ -407,6 +406,9 @@ impl Mir {
                 f.ret.name(),
                 self.effects.get(&f.name)
             ));
+            if let Some(graph) = plan.graph(&f.name) {
+                graph.render(&mut s, f);
+            }
             if let Some(body) = &f.body {
                 simd::visit(body, &mut |op, e, args| {
                     let types = args.iter().map(|a| a.ty().name()).collect::<Vec<_>>().join(", ");

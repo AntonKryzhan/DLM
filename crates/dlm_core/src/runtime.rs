@@ -300,7 +300,7 @@ impl Runtime {
             let mut report = if native.unit.ordinary_program.is_some(){RunReport{module_name:program.root().name.clone(),theory_count:0,values_evaluated:0,output:vec![],main:None}}else{self.run_module_on_current_thread(program.root())?};
             let mut vm = crate::native::vm::Vm::new(&native);
             if deterministic { vm = vm.with_deterministic_scheduler(); }
-            vm.run().map_err(|e| crate::native::error(1,e))?;
+            vm.run_diagnostic()?;
             report.output.extend(vm.output);
             Ok(report)
         })
@@ -503,9 +503,9 @@ impl Runtime {
                 let mut report=if native.unit.ordinary_program.is_some(){RunReport{module_name:program.root().name.clone(),theory_count:0,values_evaluated:0,output:vec![],main:None}}else{self.execute_module(program.root())?};
                 let mut vm = crate::native::vm::Vm::new(&native);
                 if self.deterministic_scheduler { vm = vm.with_deterministic_scheduler(); }
-                let result = vm.run();
+                let result = vm.run_diagnostic();
                 report.output.extend(vm.output);
-                match result { Ok(()) => Ok(report), Err(e) => { self.output = report.output; Err(crate::native::error(1,e)) } }
+                match result { Ok(()) => Ok(report), Err(e) => { self.output = report.output; Err(e) } }
             });
             Ok(result.map_err(|diagnostic| Box::new(RunFailure { diagnostic, output: std::mem::take(&mut self.output) })))
         });

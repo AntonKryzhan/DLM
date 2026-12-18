@@ -495,3 +495,129 @@ async fn main() -> Unit {
         "existing declarations OK",
     );
 }
+
+#[test]
+fn async_child_failure_retains_innermost_source_across_worker_and_join() {
+    let m = mir(r#"
+async fn broken() -> U64 {
+    await yield_now();
+    assert(false);
+    return 0;
+}
+async fn parent() -> U64 {
+    let task: Task<U64> = spawn_child(broken());
+    return await move task;
+}
+async fn main() -> Unit { print(await parent()); }
+"#);
+    let marker = "task failed [async broken file#0 L5] assertion failed";
+    for deterministic in [false, true] {
+        let mut vm = native::vm::Vm::new(&m);
+        if deterministic {
+            vm = vm.with_deterministic_scheduler();
+        }
+        let err = vm.run().unwrap_err();
+        assert_eq!(err, marker);
+    }
+    let d = directory();
+    let exe = d.join(if cfg!(windows) { "child.exe" } else { "child" });
+    let exe = native::build::build(&m, &exe, &Default::default(), false).unwrap();
+    let result = Command::new(exe).output().unwrap();
+    let err = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{err}");
+    assert!(err.contains(marker), "{err}");
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn async_cfg_maps_loop_and_await_lines_and_eliminates_dead_arms() {
+    let source = r#"
+async fn next(x: USize) -> USize {
+    await yield_now();
+    return x + 1;
+}
+async fn sum() -> USize {
+    let mut total: USize = 0;
+    for i in 0..4 {
+        if false { print("unreachable async arm"); }
+        total = total + (await next(i));
+    }
+    while true { return total; }
+}
+async fn main() -> Unit {
+    assert((await sum()) == USize(10));
+    print("async CFG OK");
+}
+"#;
+    let m = mir(source);
+    let rendered = m.render();
+    assert!(rendered.contains("async CFG file#0"), "{rendered}");
+    assert!(rendered.contains(" L9 branch "), "{rendered}");
+    assert!(rendered.contains(" L11 await "), "{rendered}");
+    assert!(!rendered.contains(" L0 "), "{rendered}");
+    assert!(!native::emit::emit(&m, true).contains("unreachable async arm"));
+    both(source, "async CFG OK");
+}
+
+#[test]
+fn async_declarations_and_callback_operands_keep_distinct_identities() {
+    both(
+        r#"
+record spawn repr(C) { n: U64; }
+record fn_ptr repr(C) { n: U64; }
+record resource repr(C) { n: U64; }
+fn slot_0(n: U64) -> U64 guarantees(ThreadSafe) { return n + U64(1); }
+async fn input() -> U64 { await yield_now(); return 40; }
+async fn main() -> Unit {
+    let slot_0: U64 = 1;
+    let task: Task<U64> = spawn_blocking(slot_0, await input());
+    let value: spawn = spawn((await move task) + slot_0);
+    let pointer: fn_ptr = fn_ptr(value.n);
+    let result: resource = resource(pointer.n);
+    assert(result.n == U64(42));
+    print("resolved callback OK");
+}
+"#,
+        "resolved callback OK",
+    );
+}
+
+#[test]
+fn async_runtime_reports_the_imported_file_and_preserves_partial_output() {
+    let d = directory();
+    let dependency = d.join("worker.dlm");
+    let root = d.join("app.dlm");
+    std::fs::write(&dependency, r#"module worker
+native {
+    async fn crash() -> U64 {
+        await yield_now();
+        assert(false);
+        return 0;
+    }
+}
+"#).unwrap();
+    std::fs::write(&root, r#"module app
+import worker
+native {
+    async fn main() -> Unit {
+        print("before failure");
+        let task: Task<U64> = spawn_child(crash());
+        print(await move task);
+    }
+}
+"#).unwrap();
+    let program = dlm_core::load_program_with_paths(&root, &[]).unwrap();
+    let failure = dlm_core::Runtime::new().with_deterministic_scheduler()
+        .run_program_partial(&program).unwrap_err();
+    assert_eq!(failure.output, ["before failure"]);
+    let diagnostic = &failure.diagnostic;
+    assert_eq!(diagnostic.kind, dlm_core::DiagnosticKind::RuntimeError);
+    assert_eq!(diagnostic.line, Some(5));
+    let source = &program.dependencies()[0].native.functions[0].source;
+    assert_eq!(diagnostic.span.unwrap().file_id, source.id);
+    assert_eq!(diagnostic.source_path.as_deref(), source.path.as_ref());
+    assert!(diagnostic.source_path.as_ref().unwrap().ends_with("worker.dlm"));
+    let full = dlm_core::Runtime::new().run_program(&program).unwrap_err();
+    assert_eq!(&full, diagnostic);
+    std::fs::remove_dir_all(d).unwrap();
+}

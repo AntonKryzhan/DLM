@@ -1,5 +1,5 @@
 struct Parallel {
-    mir: Arc<Mir>,
+    program: Arc<SharedProgram>,
     name: String,
     captures: Vec<Wire>,
     types: Vec<Ty>,
@@ -103,19 +103,14 @@ pub(super) fn parallel(
     } else {
         None
     };
-    let f = vm
-        .mir
-        .unit
-        .functions
-        .iter()
-        .find(|f| f.name == name)
+    let f = vm.plan.function(vm.mir, name)
         .ok_or("unknown parallel callback")?;
     let captures = values
         .into_iter()
         .map(Wire::take)
         .collect::<Result<_, _>>()?;
     let group = Arc::new(Parallel {
-        mir: Arc::new(vm.mir.clone()),
+        program: vm.share(),
         name: name.into(),
         captures,
         types: f.params.iter().skip(1).map(|(_, t)| t.clone()).collect(),

@@ -1,4 +1,4 @@
-fn async_functions(m: &Mir) -> String {
+fn async_functions(m: &Mir, plan: &ExecutionPlan) -> String {
     use super::async_core::Node;
     let mut out = String::new();
     let all = all_types(m);
@@ -40,7 +40,7 @@ fn async_functions(m: &Mir) -> String {
         if !f.async_ {
             continue;
         }
-        let g = super::async_core::lower(f, &m.unit);
+        let g = plan.graph(&f.name).expect("verified async graph");
         let n = &f.name;
         let result = c_type(&f.ret);
         let mut fields = String::new();
@@ -79,9 +79,13 @@ fn async_functions(m: &Mir) -> String {
             String::new()
         };
         writeln!(out,"typedef struct dn_async_frame_{n}{{size_t pc;bool active[{}],result_active;{fields}{result} result;}}dn_async_frame_{n};\nstatic void dn_async_drop_{n}(void*raw){{dn_async_frame_{n}*frame=raw;{result_drop}{drops}}}",g.slots.len().max(1)).unwrap();
-        writeln!(out,"static bool dn_async_poll_{n}(void*raw){{dn_async_frame_{n}*frame=raw;dn_boundary guard={{0}};jmp_buf jump;guard.jump=&jump;guard.previous=dn_current;guard.foreign_marker=dn_foreign_context;dn_current=&guard;if(DN_SETJMP(jump)){{dn_current=guard.previous;dn_async_drop_{n}(frame);dn_boundary_end(&guard,1);dn_raise();}}for(;;){{switch(frame->pc){{").unwrap();
+        let lines = g.nodes.iter().map(|node| node.line(f).to_string()).collect::<Vec<_>>().join(",");
+        let file = f.source.id.raw();
+        writeln!(out,"static const size_t dn_async_lines_{n}[]={{{lines}}};").unwrap();
+        writeln!(out,"static bool dn_async_poll_{n}(void*raw){{dn_async_frame_{n}*frame=raw;dn_boundary guard={{0}};jmp_buf jump;guard.jump=&jump;guard.previous=dn_current;guard.foreign_marker=dn_foreign_context;dn_current=&guard;if(DN_SETJMP(jump)){{if(frame->pc<sizeof dn_async_lines_{n}/sizeof(size_t))dnc_async_site(\"{n}\",{file},dn_async_lines_{n}[frame->pc]);dn_current=guard.previous;dn_async_drop_{n}(frame);dn_boundary_end(&guard,1);dn_raise();}}for(;;){{switch(frame->pc){{").unwrap();
         let mut e = Emitter {
             mir: m,
+            plan,
             temp: 0,
             locals: Vec::new(),
             guards: Vec::new(),
@@ -141,11 +145,11 @@ fn async_functions(m: &Mir) -> String {
                 Node::Branch(cond, a, b) => {
                     writeln!(out, "frame->pc=({})?{a}:{b};continue;", e.expr(cond)).unwrap();
                 }
-                Node::Await { input, output } => {
+                Node::Await { input, output, .. } => {
                     let src = &g.slots[*input];
                     let dst = &g.slots[*output];
                     let c = c_type(&dst.ty);
-                    let wait=match &src.ty{Ty::Future(_)=>format!("if(!dn_future_poll(frame->{}))goto pending;",src.name),Ty::Task(_)=>format!("unsigned status=dn_task_poll_ready(frame->{});if(status<2)goto pending;if(status!=2)dn_fail(status==3?\"task cancelled\":status==5?\"executor queue full or closed\":\"task failed\");",src.name),_=>unreachable!()};
+                    let wait=match &src.ty{Ty::Future(_)=>format!("if(!dn_future_poll(frame->{}))goto pending;",src.name),Ty::Task(_)=>format!("unsigned status=dn_task_poll_ready(frame->{});if(status<2)goto pending;if(status!=2)dn_fail(dnc_task_error(frame->{},status));",src.name,src.name),_=>unreachable!()};
                     let drop_dst = if check::owned(&dst.ty, &m.unit.records) {
                         format!(
                             "if(frame->active[{output}]){}(&frame->{});",

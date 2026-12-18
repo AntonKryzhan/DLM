@@ -1,7 +1,7 @@
 use super::async_vm::{Future, PollContext};
 use super::{
-    vm::{Value, Vm},
-    Mir, Ty,
+    vm::{SharedProgram, Value, Vm},
+    Diagnostic, Ty,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -84,7 +84,7 @@ impl Wire {
 }
 enum Work {
     Native {
-        mir: Mir,
+        program: Arc<SharedProgram>,
         name: String,
         args: Vec<Wire>,
     },
@@ -149,6 +149,7 @@ impl std::fmt::Debug for Executor {
 struct Progress {
     status: u32,
     result: Option<Result<Wire, String>>,
+    failure: Option<Arc<Diagnostic>>,
     observer: Option<Weak<PollWake>>,
 }
 struct TaskState {
@@ -162,17 +163,19 @@ impl TaskState {
             progress: Mutex::new(Progress {
                 status: 0,
                 result: None,
+                failure: None,
                 observer: None,
             }),
             wake: Condvar::new(),
             cancelled: Arc::new(Cancellation::new(parent)),
         }
     }
-    fn complete(&self, status: u32, result: Option<Result<Wire, String>>) {
+    fn complete(&self, status: u32, result: Option<Result<Wire, String>>, failure: Option<Arc<Diagnostic>>) {
         let observer = {
             let mut progress = self.progress.lock().unwrap();
             progress.status = status;
             progress.result = result;
+            progress.failure = failure;
             self.wake.notify_all();
             progress.observer.take()
         };
@@ -299,9 +302,18 @@ impl Task {
         }
         p.status
     }
-    pub(super) fn take(&self) -> Result<Value, String> {
+    pub(super) fn take(&self, vm: &mut Vm<'_>) -> Result<Value, String> {
         let status = self.wait(u32::MAX);
         let mut p = self.state.progress.lock().unwrap();
+        if status == 4 {
+            if let Some(Err(cause)) = &p.result {
+                if let Some(failure) = &p.failure {
+                    vm.failure = Some(failure.clone());
+                    return Err(cause.clone());
+                }
+                return Err(format!("task failed: {cause}"));
+            }
+        }
         if status != 2 {
             return Err(match status {
                 3 => "task cancelled",
@@ -354,14 +366,14 @@ impl Pool {
     }
     pub(super) fn spawn_blocking(
         self: &Arc<Self>,
-        mir: Mir,
+        program: Arc<SharedProgram>,
         name: String,
         args: Vec<Wire>,
         limit: u64,
         output: Arc<Mutex<Vec<String>>>,
     ) -> Result<Arc<Task>, String> {
         if self.deterministic {
-            return Ok(self.submit(Work::Native { mir, name, args }, limit, output));
+            return Ok(self.submit(Work::Native { program, name, args }, limit, output));
         }
         let executor = self
             .blocking
@@ -370,7 +382,7 @@ impl Pool {
             .as_ref()
             .cloned()
             .ok_or("blocking task requires an async scope")?;
-        Ok(executor.spawn(mir, name, args, limit, output))
+        Ok(executor.spawn(program, name, args, limit, output))
     }
     pub(super) fn spawn_future(
         self: &Arc<Self>,
@@ -430,7 +442,7 @@ fn execute(pool: &Arc<Pool>, job: Job) {
         if polling {
             pool.queue.lock().unwrap().polling -= 1;
         }
-        state.complete(3, None);
+        state.complete(3, None, None);
         return;
     }
     if pool.deterministic {
@@ -442,13 +454,14 @@ fn execute(pool: &Arc<Pool>, job: Job) {
         _ => None,
     };
     let mut suspended = None;
+    let mut failure = None;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if polls >= limit {
             return Err("task execution step limit exceeded".into());
         }
         match work {
-            Work::Native { mir, name, args } => {
-                let mut vm = Vm::new(&mir).with_step_limit(limit);
+            Work::Native { program, name, args } => {
+                let mut vm = Vm::from_shared(&program).with_step_limit(limit);
                 vm.deterministic = pool.deterministic;
                 vm.cancellation = Some(state.cancelled.clone());
                 vm.task_output = Some(output.clone());
@@ -456,16 +469,18 @@ fn execute(pool: &Arc<Pool>, job: Job) {
                 let result = vm
                     .call(&name, args.into_iter().map(Wire::value).collect())
                     .and_then(Wire::take);
+                failure = vm.failure.take();
                 output.lock().unwrap().extend(vm.output);
                 result.map(Some)
             }
             Work::Parallel(group) => {
-                let mut vm = Vm::new(&group.mir).with_step_limit(limit);
+                let mut vm = Vm::from_shared(&group.program).with_step_limit(limit);
                 vm.deterministic = pool.deterministic;
                 vm.cancellation = Some(state.cancelled.clone());
                 vm.task_output = Some(output.clone());
                 vm.task_pool = Some(pool.clone());
                 let result = group.run(&mut vm);
+                failure = vm.failure.take();
                 output.lock().unwrap().extend(vm.output);
                 result.map(Some)
             }
@@ -478,7 +493,9 @@ fn execute(pool: &Arc<Pool>, job: Job) {
                     limit,
                     wake.clone(),
                 );
-                if future.poll(&context)? {
+                let ready = future.poll(&context);
+                failure = context.failure.get().cloned();
+                if ready? {
                     future.take().map(Some)
                 } else {
                     suspended = Some((future, wake, context.deadline()));
@@ -517,7 +534,7 @@ fn execute(pool: &Arc<Pool>, job: Job) {
             pool.queue.lock().unwrap().polling -= 1;
         }
         let result = result.map(|v| v.unwrap());
-        state.complete(if result.is_ok() { 2 } else { 4 }, Some(result));
+        state.complete(if result.is_ok() { 2 } else { 4 }, Some(result), failure);
     }
 }
 impl Executor {
@@ -597,14 +614,14 @@ impl Executor {
     }
     pub(super) fn spawn(
         &self,
-        mir: Mir,
+        program: Arc<SharedProgram>,
         name: String,
         args: Vec<Wire>,
         limit: u64,
         output: Arc<Mutex<Vec<String>>>,
     ) -> Arc<Task> {
         self.pool
-            .submit(Work::Native { mir, name, args }, limit, output)
+            .submit(Work::Native { program, name, args }, limit, output)
     }
 }
 impl Drop for Executor {
@@ -935,7 +952,7 @@ pub(super) fn intrinsic(
                 let Value::Task(t) = &v[0] else {
                     return Err("closed task".into());
                 };
-                let result = t.take();
+                let result = t.take(vm);
                 vm.flush_tasks();
                 return result;
             }
@@ -1039,7 +1056,7 @@ pub(super) fn block_on(vm: &mut Vm<'_>, future: Arc<Future>) -> Result<Value, St
         vm.limit,
         vm.task_output.get_or_insert_with(Default::default).clone(),
     );
-    let result = task.take();
+    let result = task.take(vm);
     vm.flush_tasks();
     drop(task);
     drop(pool);

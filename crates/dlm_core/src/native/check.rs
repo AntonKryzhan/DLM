@@ -260,7 +260,7 @@ pub(super) fn parallel_callback(f: &Function, records: &[Record]) -> bool {
 pub(super) fn async_storable(t: &Ty, records:&[Record]) -> bool {
     match t {Ty::Future(t)|Ty::Task(t)=>sendable(t,records),_=>sendable(t,records)}
 }
-fn compatible(got: &Ty, want: &Ty) -> bool {
+pub(super) fn compatible(got: &Ty, want: &Ty) -> bool {
     got == want || matches!((got,want),(Ty::Ref(a,true),Ty::Ref(b,false)) if a==b)
 }
 pub fn owned(t: &Ty, records: &[Record]) -> bool {
@@ -582,7 +582,11 @@ fn symbol(n: &str) -> bool {
             .enumerate()
             .all(|(i, b)| b.is_ascii_alphabetic() || b == b'_' || (i > 0 && b.is_ascii_digit()))
 }
-pub fn check(mut unit: Unit) -> Result<Mir, Vec<Diagnostic>> {
+pub fn check(unit: Unit) -> Result<Mir, Vec<Diagnostic>> {
+    check_prepared(unit).map(|(mir, _)| mir)
+}
+
+pub(super) fn check_prepared(mut unit: Unit) -> Result<(Mir, ExecutionPlan), Vec<Diagnostic>> {
     for f in &mut unit.functions {if f.async_ {f.guarantees.insert("ThreadSafe".into());}}
     let mut errors = Vec::new();
     let mut names = BTreeSet::new();
@@ -779,6 +783,7 @@ pub fn check(mut unit: Unit) -> Result<Mir, Vec<Diagnostic>> {
         return Err(errors);
     }
     let ordinary_ir = super::bridge::lower(&unit)?;
+    let symbols = Symbols::new(&unit);
     let signatures = unit.functions.clone();
     let records = unit.records.clone();
     let mut effects = BTreeMap::new();
@@ -825,6 +830,7 @@ pub fn check(mut unit: Unit) -> Result<Mir, Vec<Diagnostic>> {
         let mut c = Check {
             records: &records,
             functions: &signatures,
+            symbols: &symbols,
             ret: f.ret.clone(),
             async_: f.async_,
             borrow_result: f.borrow_result.clone(),
@@ -948,7 +954,7 @@ pub fn check(mut unit: Unit) -> Result<Mir, Vec<Diagnostic>> {
     };
     for t in super::emit::all_types(&mir) {
         if let Ty::Resource(value, finalizer) = t {
-            let Some(f) = mir.unit.functions.iter().find(|f| f.name == finalizer) else {
+            let Some(f) = symbols.function_id(&finalizer).map(|id| &mir.unit.functions[id]) else {
                 errors.push(error(1, format!("unknown resource finalizer {finalizer}")));
                 continue;
             };
@@ -976,7 +982,9 @@ pub fn check(mut unit: Unit) -> Result<Mir, Vec<Diagnostic>> {
         }
     }
     if errors.is_empty() {
-        Ok(mir)
+        let plan = ExecutionPlan::prepare(&mir, symbols);
+        plan.verify().map_err(|d| vec![d])?;
+        Ok((mir, plan))
     } else {
         Err(errors)
     }
@@ -1000,12 +1008,19 @@ fn reaches(
 struct Check<'a> {
     records: &'a [Record],
     functions: &'a [Function],
+    symbols: &'a Symbols,
     ret: Ty,
     async_: bool,
     borrow_result: Option<String>,
     effect: Effects,
 }
-impl Check<'_> {
+impl<'a> Check<'a> {
+    fn function(&self, name: &str) -> Option<&'a Function> {
+        self.symbols.function_id(name).map(|id| &self.functions[id])
+    }
+    fn record(&self, name: &str) -> Option<&'a Record> {
+        self.symbols.record_id(name).map(|id| &self.records[id])
+    }
     fn expect(&mut self, e: &mut Expr, t: &Ty, env: &mut Env) -> Result<(), Diagnostic> {
         let got = self.expr(e, Some(t), env)?;
         if !compatible(&got, t) {
@@ -1109,9 +1124,7 @@ impl Check<'_> {
         // every verification pass, including the native build trust boundary.
         if let Op::Call(name, types, args) = &mut e.op {
             if let Some(op) = SimdOp::parse(name) {
-                if !self.functions.iter().any(|f| f.name == *name)
-                    && !self.records.iter().any(|r| r.name == *name)
-                {
+                if !self.symbols.declares(name) {
                     e.op = Op::Simd(op, std::mem::take(types), std::mem::take(args));
                 }
             }
@@ -1266,7 +1279,7 @@ impl Check<'_> {
                         t => t,
                     };
                     if let Ty::Record(n) = bt {
-                        if self.records.iter().any(|r| r.name == *n && r.packed) {
+                        if self.record(n).is_some_and(|r| r.packed) {
                             return Err(error(l, "packed fields cannot be borrowed"));
                         }
                     }
@@ -1508,7 +1521,7 @@ impl Check<'_> {
                     let Ty::Record(r) = rt else {
                         return Err(error(l, "field access requires a record"));
                     };
-                    let d = self.records.iter().find(|d| d.name == *r).unwrap();
+                    let d = self.record(r).unwrap();
                     if d.union && env.unsafe_ == 0 {
                         return Err(error(l, "union field access requires unsafe"));
                     }
@@ -1637,7 +1650,7 @@ impl Check<'_> {
         env: &mut Env,
         l: usize,
     ) -> Result<Ty, Diagnostic> {
-        if let Some(f) = self.functions.iter().find(|f| f.name == n) {
+        if let Some(f) = self.function(n) {
             if !types.is_empty() {
                 return Err(error(
                     l,
@@ -1683,7 +1696,7 @@ impl Check<'_> {
             if f.async_ {self.effect.alloc=true;self.effect.fail=true;return Ok(Ty::Future(Box::new(f.ret.clone())));}
             return Ok(f.ret.clone());
         }
-        if let Some(r) = self.records.iter().find(|r| r.name == n) {
+        if let Some(r) = self.record(n) {
             if r.union {
                 return Err(error(
                     l,
@@ -1740,11 +1753,11 @@ impl Check<'_> {
                 let lock=self.expr(&mut args[0],None,env)?;let Ty::Ref(lock,_) = lock else{return Err(error(l,"lock callback expects a borrowed lock"));};
                 let t=match (&*lock,n){(Ty::Mutex(t),"mutex_with")|(Ty::RwLock(t),"rw_read"|"rw_write")=>t.clone(),_=>return Err(error(l,"wrong shared lock type"))};
                 let Op::Name(name)=&args[1].op else{return Err(error(l,"lock callback requires a function declaration"));};
-                let f=self.functions.iter().find(|f|f.name==*name).cloned().ok_or_else(||error(l,"unknown lock callback"))?;
+                let f=self.function(name).ok_or_else(||error(l,"unknown lock callback"))?;
                 let expected=Ty::Ref(t,n!="rw_read");
                 if f.async_||f.unsafe_||f.body.is_none()||!f.guarantees.contains("ThreadSafe")||f.params.first().map(|(_,t)|t)!=Some(&expected)||!sendable(&f.ret,self.records){return Err(error(l,"lock callback must be a ThreadSafe native function with the matching borrowed value and a Send-safe result"));}
                 args[1].ty=Some(Ty::Unit);self.args(&mut args[2..],&f.params.iter().skip(1).map(|(_,t)|t.clone()).collect::<Vec<_>>(),env,l)?;
-                self.effect.calls.insert(f.name);self.effect.blocking=true;self.effect.fail=true;Ok(f.ret)
+                self.effect.calls.insert(f.name.clone());self.effect.blocking=true;self.effect.fail=true;Ok(f.ret.clone())
             }
             "sleep" => {arity(1)?;self.expect(&mut args[0],&Ty::Scalar(Scalar::U32),env)?;self.effect.alloc=true;self.effect.fail=true;Ok(Ty::Future(Box::new(Ty::Unit)))}
             "yield_now" => {arity(0)?;self.effect.alloc=true;self.effect.fail=true;Ok(Ty::Future(Box::new(Ty::Unit)))}
@@ -1766,9 +1779,8 @@ impl Check<'_> {
                 let Op::Name(name) = &args[4].op else {
                     return Err(error(l, "parallel loop requires a function declaration"));
                 };
-                let f = self.functions.iter().find(|f| f.name == *name)
-                    .cloned().ok_or_else(|| error(l, "unknown parallel callback"))?;
-                if !parallel_callback(&f, self.records) || (n == "parallel_for" && f.ret != Ty::Unit) {
+                let f = self.function(name).ok_or_else(|| error(l, "unknown parallel callback"))?;
+                if !parallel_callback(f, self.records) || (n == "parallel_for" && f.ret != Ty::Unit) {
                     return Err(error(l, "parallel callback must be a checked ThreadSafe function taking USize and copyable data or shared Sync references; parallel_for requires Unit"));
                 }
                 let index = Ty::Scalar(Scalar::USize);
@@ -1779,20 +1791,20 @@ impl Check<'_> {
                 self.args(&mut args[5..], &f.params.iter().skip(1).map(|(_, t)| t.clone())
                     .collect::<Vec<_>>(), env, l)?;
                 env.pending.truncate(before);
-                self.effect.calls.insert(f.name);
+                self.effect.calls.insert(f.name.clone());
                 self.effect.alloc = true;
                 self.effect.blocking = true;
                 self.effect.fail = true;
                 self.effect.unbounded = true;
-                Ok(if n == "parallel_for" { Ty::Unit } else { Ty::Buffer(Box::new(f.ret)) })
+                Ok(if n == "parallel_for" { Ty::Unit } else { Ty::Buffer(Box::new(f.ret.clone())) })
             }
             "spawn_blocking" => {
                 if !self.async_ || args.is_empty() {return Err(error(l,"spawn_blocking requires an async scope and a ThreadSafe native function"));}
                 let Op::Name(name)=&args[0].op else{return Err(error(l,"spawn_blocking requires a function declaration"));};
-                let f=self.functions.iter().find(|f|f.name==*name).cloned().ok_or_else(||error(l,"unknown blocking task function"))?;
+                let f=self.function(name).ok_or_else(||error(l,"unknown blocking task function"))?;
                 if f.async_||f.unsafe_||f.body.is_none()||!f.guarantees.contains("ThreadSafe")||!f.params.iter().all(|(_,t)|sendable(t,self.records))||!sendable(&f.ret,self.records){return Err(error(l,"blocking task requires a checked ThreadSafe function and owned Send-safe values"));}
                 args[0].ty=Some(Ty::Unit);self.args(&mut args[1..],&f.params.iter().map(|(_,t)|t.clone()).collect::<Vec<_>>(),env,l)?;
-                self.effect.calls.insert(f.name);self.effect.alloc=true;self.effect.fail=true;Ok(Ty::Task(Box::new(f.ret)))
+                self.effect.calls.insert(f.name.clone());self.effect.alloc=true;self.effect.fail=true;Ok(Ty::Task(Box::new(f.ret.clone())))
             }
             "spawn_child" => {
                 arity(1)?;if !self.async_ {return Err(error(l,"spawn_child requires an async execution scope"));}
@@ -1847,7 +1859,7 @@ impl Check<'_> {
                     *env=before;
                 }
                 let Op::Name(name) = &args[1].op else { return Err(error(l, "spawn requires a function declaration")); };
-                let f = self.functions.iter().find(|f| f.name == *name).cloned().ok_or_else(|| error(l, "unknown task function"))?;
+                let f = self.function(name).ok_or_else(|| error(l, "unknown task function"))?;
                 if f.async_ || f.body.is_none() || f.unsafe_ || !f.guarantees.contains("ThreadSafe") {
                     return Err(error(l, "spawn requires a checked native function with guarantees(ThreadSafe)"));
                 }
@@ -1857,9 +1869,9 @@ impl Check<'_> {
                 self.expect(&mut args[0], &Ty::Ref(Box::new(Ty::Executor),false), env)?;
                 args[1].ty=Some(Ty::Unit);
                 self.args(&mut args[2..], &f.params.iter().map(|(_,t)|t.clone()).collect::<Vec<_>>(), env,l)?;
-                self.effect.calls.insert(f.name);
+                self.effect.calls.insert(f.name.clone());
                 self.effect.alloc=true; self.effect.blocking=true; self.effect.fail=true;
-                Ok(Ty::Task(Box::new(f.ret)))
+                Ok(Ty::Task(Box::new(f.ret.clone())))
             }
             "join" => {
                 arity(1)?;
@@ -1944,11 +1956,8 @@ impl Check<'_> {
                         "callback contract must name a trusted extern declaration",
                     ));
                 };
-                let contract = self
-                    .functions
-                    .iter()
-                    .find(|f| f.name == *name && f.library.is_some())
-                    .cloned()
+                let contract = self.function(name)
+                    .filter(|f| f.library.is_some())
                     .ok_or_else(|| {
                         error(
                             l,
@@ -1987,7 +1996,7 @@ impl Check<'_> {
                     env,
                     l,
                 )?;
-                Ok(contract.ret)
+                Ok(contract.ret.clone())
             }
             "size_of" | "align_of" | "abi_version" | "abi_fingerprint" => {
                 arity(0)?;
@@ -2018,10 +2027,7 @@ impl Check<'_> {
                     return Err(error(l, "resource requires Resource<T,finalizer>"));
                 };
                 validate_ty(&t, self.records, l)?;
-                let f = self
-                    .functions
-                    .iter()
-                    .find(|f| f.name == *finalizer)
+                let f = self.function(finalizer)
                     .ok_or_else(|| error(l, "unknown resource finalizer"))?;
                 if f.unsafe_ && env.unsafe_ == 0 {
                     return Err(error(
@@ -2521,10 +2527,7 @@ impl Check<'_> {
                 let Op::Name(name) = &args[0].op else {
                     return Err(error(l, "fn_ptr requires a function declaration"));
                 };
-                let f = self
-                    .functions
-                    .iter()
-                    .find(|f| f.name == *name)
+                let f = self.function(name)
                     .ok_or_else(|| error(l, "unknown callback function"))?;
                 if f.async_ || !f.params.iter().all(|(_, t)| abi(t, self.records)) || !abi(&f.ret, self.records)
                 {

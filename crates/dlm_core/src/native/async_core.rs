@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "async_verify.rs"]
+mod verify;
+
 #[derive(Debug, Clone)]
 pub(super) struct Slot {
     pub name: String,
@@ -12,11 +15,12 @@ pub(super) enum Node {
     Drop(Vec<usize>),
     Branch(Expr, usize, usize),
     Jump(usize),
-    Await { input: usize, output: usize },
+    Await { input: usize, output: usize, line: usize },
     Return(Expr),
 }
 #[derive(Debug, Clone)]
 pub(super) struct Graph {
+    pub function: usize,
     pub slots: Vec<Slot>,
     pub nodes: Vec<Node>,
     pub parameters: Vec<usize>,
@@ -28,7 +32,7 @@ struct Loop {
     depth: usize,
 }
 struct Builder<'a> {
-    unit: &'a Unit,
+    symbols: &'a Symbols,
     records: &'a [Record],
     graph: Graph,
     bindings: BTreeMap<String, usize>,
@@ -85,18 +89,6 @@ impl Builder<'_> {
         self.emit(Node::Eval(id, e));
         id
     }
-    fn callback_symbol(&self, name: &str, index: usize, arg: &Expr) -> bool {
-        if self.unit.shadows_intrinsic(name) {
-            return false;
-        }
-        match name {
-            "fn_ptr" | "call_trusted" | "spawn_blocking" => index == 0,
-            "spawn" => index == 1 && *arg.ty() == Ty::Unit && matches!(&arg.op, Op::Name(_)),
-            "mutex_with" | "rw_read" | "rw_write" => index == 1,
-            "parallel_for" | "parallel_map" => index == 4,
-            _ => false,
-        }
-    }
     fn renamed(&self, e: &Expr) -> Expr {
         let mut e = e.clone();
         match &mut e.op {
@@ -116,8 +108,9 @@ impl Builder<'_> {
                 for a in args { *a = self.renamed(a); }
             }
             Op::Call(n, _, args) => {
+                let callback = self.symbols.resolve(n, args).callback();
                 for (i, a) in args.iter_mut().enumerate() {
-                    if !self.callback_symbol(n, i, a) {
+                    if callback != Some(i) {
                         *a = self.renamed(a);
                     }
                 }
@@ -161,7 +154,7 @@ impl Builder<'_> {
                 let input = self.save(a, temps);
                 let output = self.slot(e.ty().clone());
                 temps.push(output);
-                self.emit(Node::Await { input, output });
+                self.emit(Node::Await { input, output, line: e.line });
                 return self.value(output, e.line);
             }
             Op::Binary(n, a, b) if n == "&&" || n == "||" => {
@@ -215,9 +208,10 @@ impl Builder<'_> {
                 Op::Simd(*op, types.clone(), values)
             }
             Op::Call(n, types, args) => {
+                let callback = self.symbols.resolve(n, args).callback();
                 let mut values = Vec::new();
                 for (i, a) in args.iter().enumerate() {
-                    if self.callback_symbol(n, i, a) {
+                    if callback == Some(i) {
                         values.push(a.clone());
                         continue;
                     }
@@ -270,7 +264,7 @@ impl Builder<'_> {
             self.stmt(stmt);
         }
         let vars = self.scopes.pop().unwrap();
-        self.emit(Node::Drop(vars));
+        self.drop_temps(vars);
         self.bindings = before;
     }
     fn exit_loop(&mut self, is_break: bool) {
@@ -280,7 +274,7 @@ impl Builder<'_> {
             .flatten()
             .copied()
             .collect::<Vec<_>>();
-        self.emit(Node::Drop(scopes));
+        self.drop_temps(scopes);
         let pc = self.emit(Node::Jump(0));
         let l = self.loops.last_mut().unwrap();
         if is_break {
@@ -331,8 +325,7 @@ impl Builder<'_> {
             Stmt::If(c, a, b) => {
                 let mut temps = Vec::new();
                 let c = self.expr(c, &mut temps);
-                let id = self.save(c, &mut temps);
-                let branch = self.emit(Node::Branch(self.value(id, c_line(s)), 0, 0));
+                let branch = self.emit(Node::Branch(c, 0, 0));
                 let yes = self.graph.nodes.len();
                 self.drop_temps(temps.clone());
                 self.block(a);
@@ -350,10 +343,8 @@ impl Builder<'_> {
             Stmt::While(c, b) => {
                 let start = self.graph.nodes.len();
                 let mut temps = Vec::new();
-                let line = c.line;
                 let c = self.expr(c, &mut temps);
-                let id = self.save(c, &mut temps);
-                let branch = self.emit(Node::Branch(self.value(id, line), 0, 0));
+                let branch = self.emit(Node::Branch(c, 0, 0));
                 let body = self.graph.nodes.len();
                 self.drop_temps(temps.clone());
                 self.loops.push(Loop {
@@ -380,6 +371,7 @@ impl Builder<'_> {
                 }
             }
             Stmt::For(name, a, b, body) => {
+                let line = a.line;
                 let mut temps = Vec::new();
                 let a = self.expr(a, &mut temps);
                 let index = self.slot(a.ty().clone());
@@ -391,11 +383,11 @@ impl Builder<'_> {
                 let cond = Expr {
                     op: Op::Binary(
                         "<".into(),
-                        Box::new(self.value(index, 0)),
-                        Box::new(self.value(end, 0)),
+                        Box::new(self.value(index, line)),
+                        Box::new(self.value(end, line)),
                     ),
                     ty: Some(Ty::Bool),
-                    line: 0,
+                    line,
                 };
                 let branch = self.emit(Node::Branch(cond, 0, 0));
                 let body_pc = self.graph.nodes.len();
@@ -410,15 +402,15 @@ impl Builder<'_> {
                 let add = Expr {
                     op: Op::Binary(
                         "+".into(),
-                        Box::new(self.value(index, 0)),
+                        Box::new(self.value(index, line)),
                         Box::new(Expr {
                             op: Op::Number("1".into()),
                             ty: Some(self.graph.slots[index].ty.clone()),
-                            line: 0,
+                            line,
                         }),
                     ),
                     ty: Some(self.graph.slots[index].ty.clone()),
-                    line: 0,
+                    line,
                 };
                 self.emit(Node::Eval(index, add));
                 self.emit(Node::Jump(start));
@@ -455,18 +447,14 @@ fn b_line(s: &Stmt) -> usize {
         0
     }
 }
-fn c_line(s: &Stmt) -> usize {
-    if let Stmt::If(c, _, _) = s {
-        c.line
-    } else {
-        0
-    }
-}
-pub(super) fn lower(f: &Function, unit: &Unit) -> Graph {
+pub(super) fn lower(function: usize, unit: &Unit, symbols: &Symbols) -> Result<Graph, Diagnostic> {
+    let f = &unit.functions[function];
+    let body = f.body.as_ref().ok_or_else(|| error(f.line, "missing async body").in_source(&f.source))?;
     let mut b = Builder {
-        unit,
+        symbols,
         records: &unit.records,
         graph: Graph {
+            function,
             slots: Vec::new(),
             nodes: Vec::new(),
             parameters: Vec::new(),
@@ -480,7 +468,7 @@ pub(super) fn lower(f: &Function, unit: &Unit) -> Graph {
         b.graph.parameters.push(id);
         b.bindings.insert(name.clone(), id);
     }
-    b.block(f.body.as_ref().unwrap());
+    b.block(body);
     if f.ret == Ty::Unit {
         b.emit(Node::Return(Expr {
             op: Op::Call("zero".into(), vec![Ty::Unit], vec![]),
@@ -488,5 +476,6 @@ pub(super) fn lower(f: &Function, unit: &Unit) -> Graph {
             line: f.line,
         }));
     }
-    b.graph
+    b.graph.optimize(f, unit, symbols)?;
+    Ok(b.graph)
 }

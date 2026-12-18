@@ -356,6 +356,40 @@ REVIEWED_NATIVE_BOUNDARY_UPDATES = {
 }
 
 
+REVIEWED_ASYNC_CFG_UPDATES = {
+    "crates/dlm_core/src/native/mod.rs": (
+        REVIEWED_SIMD_UPDATES["crates/dlm_core/src/native/mod.rs"][0],
+        "f9ed1e4eee5dbd7f698dc55be5f9e8313a50c1750f8f86d85f68e0122180a452",
+        "Expose verified native async continuations in MIR output without changing public MIR fields or the network ABI.",
+    ),
+    "crates/dlm_core/src/native/check.rs": (
+        REVIEWED_ASYNC_CLOSE_UPDATES["crates/dlm_core/src/native/check.rs"][0],
+        "e807f06389bd45b07796e70c4d81a5828f09f98bfad8910ea448823c555d750b",
+        "Check typed async control flow during native checking using the existing reference compatibility rules.",
+    ),
+    "crates/dlm_core/src/native/build.rs": (
+        REVIEWED_SIMD_UPDATES["crates/dlm_core/src/native/build.rs"][0],
+        "c388434dc42a0d8f394c1e71f733b26c16374a4f1498291da832befed3018a81",
+        "Pass the verified plan from the existing code generation trust boundary to the native emitter.",
+    ),
+    "crates/dlm_core/src/native/emit.rs": (
+        REVIEWED_NATIVE_BOUNDARY_UPDATES["crates/dlm_core/src/native/emit.rs"][0],
+        "bfe375917c999619d0d7d9be39c54a50eee239035357d9b67710c6388d78c5e5",
+        "Use indexed callable declarations, shared async graphs and owned diagnostics when joining tasks. Network signatures are unchanged.",
+    ),
+    "crates/dlm_core/src/native/vm.rs": (
+        REVIEWED_SIMD_UPDATES["crates/dlm_core/src/native/vm.rs"][0],
+        "8c029e80af878bfa0a23f219a2c2eb009ba28368b34c9294811d4ec733629d42",
+        "Share immutable checked declarations and async graphs across interpreter tasks, resources and parallel workers.",
+    ),
+    "crates/dlm_core/src/runtime.rs": (
+        REVIEWED_NATIVE_S2_UPDATES["crates/dlm_core/src/runtime.rs"][0],
+        "918d20abf8281d8cf961cf8850c2fccff0b1bbbfb2cc6c75921e6df5363c11e8",
+        "Keep structured async source diagnostics in full and partial native program runs. No network API changes.",
+    ),
+}
+
+
 # The ordering is deliberate: historical reasons remain stable, including
 # entries whose successor is also explicitly reviewed.
 REVIEWED_UPDATE_GROUPS = (
@@ -370,6 +404,7 @@ REVIEWED_UPDATE_GROUPS = (
     (REVIEWED_ARRAY_UPDATES, None),
     (REVIEWED_ASYNC_CLOSE_UPDATES, None),
     (REVIEWED_NATIVE_BOUNDARY_UPDATES, None),
+    (REVIEWED_ASYNC_CFG_UPDATES, None),
 )
 
 

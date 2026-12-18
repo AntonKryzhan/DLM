@@ -43,9 +43,31 @@ static bool dn_future_poll(dn_future*f){dn_nonnull(f);if(!f->ready)f->ready=f->p
 typedef struct dn_pool dn_pool;
 typedef struct dn_task dn_task;
 typedef struct dn_executor {dn_pool *pool;uint64_t owner;} dn_executor;
-struct dn_task {dn_pool *pool;dn_task *next,*all_next,*observer;void(*run)(void*);bool(*poll)(void*);void(*dispose)(void*);void *data,*result;unsigned state;uint64_t wake_at;bool notified;_Atomic bool cancelled;dn_task *cancel_parent;_Atomic bool *cancel_group;char error[256];};
+typedef struct {const char *function;uint32_t file;size_t line;} dnc_site;
+struct dn_task {dn_pool *pool;dn_task *next,*all_next,*observer;void(*run)(void*);bool(*poll)(void*);void(*dispose)(void*);void *data,*result;unsigned state;uint64_t wake_at;bool notified;_Atomic bool cancelled;dn_task *cancel_parent;_Atomic bool *cancel_group;char error[256];dnc_site site;};
 struct dn_pool {dnc_sync sync;dnc_thread *threads;size_t workers,capacity,queued,references,waiting_count,polling;bool closing,favor_waiting;dn_task *head,*tail,*tasks,*waiting,*waiting_tail;dn_executor*blocking;};
 static DN_TLS dn_task *dnc_current_task;
+static DN_TLS char dnc_failure[512];
+static void dnc_async_site(const char *function,uint32_t file,size_t line) {
+ if(dnc_current_task && !dnc_current_task->site.function)
+  dnc_current_task->site=(dnc_site){function,file,line};
+}
+/* A joined task may be freed immediately. Copy its diagnostic before disposal. */
+static const char *dnc_task_error(const dn_task *task,unsigned status) {
+ if(status==3)return "task cancelled";
+ if(status==5)return "executor queue full or closed";
+ if(status!=4 || !task->error[0])return "task failed";
+ dnc_site site=task->site;
+ if(dnc_current_task){
+  if(site.function)dnc_current_task->site=site;
+  snprintf(dnc_failure,sizeof dnc_failure,"%s",task->error);
+ }else if(site.function){
+  snprintf(dnc_failure,sizeof dnc_failure,"task failed [async %s file#%u L%zu] %s",site.function,(unsigned)site.file,site.line,task->error);
+ }else{
+  snprintf(dnc_failure,sizeof dnc_failure,"task failed: %s",task->error);
+ }
+ return dnc_failure;
+}
 static bool dnc_cancelled(dn_task *task) {
  for (; task; task = task->cancel_parent) {
   if (atomic_load_explicit(&task->cancelled, memory_order_acquire) ||

@@ -1,7 +1,7 @@
 use super::{
     async_core::{Graph, Node},
     concurrent::{Cancellation, Endpoint, PollWake, Pool, Wire},
-    vm::{dispose_cell, Cell, Value, Vm},
+    vm::{dispose_cell, Cell, SharedProgram, Value, Vm},
     *,
 };
 use std::{
@@ -12,8 +12,8 @@ use std::{
 };
 
 struct Frame {
-    mir: Arc<Mir>,
-    graph: Graph,
+    program: Arc<SharedProgram>,
+    graph: Arc<Graph>,
     pc: usize,
     values: BTreeMap<String, Wire>,
     steps: u64,
@@ -52,6 +52,7 @@ pub(super) struct PollContext {
     limit: u64,
     wake: Arc<PollWake>,
     deadline: DeadlineCell<Option<Instant>>,
+    pub(super) failure: std::cell::OnceCell<Arc<Diagnostic>>,
 }
 impl PollContext {
     pub(super) fn new(
@@ -68,6 +69,7 @@ impl PollContext {
             limit,
             wake,
             deadline: DeadlineCell::new(None),
+            failure: Default::default(),
         }
     }
     fn park(&self, deadline: Instant) {
@@ -82,15 +84,15 @@ impl PollContext {
     }
 }
 impl Future {
-    pub(super) fn function(mir: Mir, f: &Function, args: Vec<Value>) -> Result<Arc<Self>, String> {
-        let graph = async_core::lower(f, &mir.unit);
+    pub(super) fn function(program: Arc<SharedProgram>, f: &Function, args: Vec<Value>) -> Result<Arc<Self>, String> {
+        let graph = program.plan.graph(&f.name).ok_or("missing async graph")?.clone();
         let mut values = BTreeMap::new();
         for (id, value) in graph.parameters.iter().zip(args) {
             values.insert(graph.slots[*id].name.clone(), Wire::take(value)?);
         }
         Ok(Arc::new(Self {
             state: Mutex::new(State::Function(Frame {
-                mir: Arc::new(mir),
+                program,
                 graph,
                 pc: 0,
                 values,
@@ -240,20 +242,20 @@ impl Future {
 fn clean(frame: &Frame, env: &mut BTreeMap<String, Cell>) {
     for slot in frame.graph.slots.iter().rev() {
         if let Some(value) = env.remove(&slot.name) {
-            dispose_cell(&value, &slot.ty, &frame.mir);
+            dispose_cell(&value, &slot.ty, &frame.program.mir);
         }
     }
 }
 fn put(frame: &Frame, env: &mut BTreeMap<String, Cell>, id: usize, value: Value) {
     let slot = &frame.graph.slots[id];
     if let Some(old) = env.remove(&slot.name) {
-        dispose_cell(&old, &slot.ty, &frame.mir);
+        dispose_cell(&old, &slot.ty, &frame.program.mir);
     }
     env.insert(slot.name.clone(), Rc::new(RefCell::new(value)));
 }
 fn poll_frame(frame: &mut Frame, ctx: &PollContext) -> Result<Option<Wire>, String> {
-    let mir = frame.mir.clone();
-    let mut vm = Vm::new(&mir).with_step_limit(ctx.limit);
+    let program = frame.program.clone();
+    let mut vm = Vm::from_shared(&program).with_step_limit(ctx.limit);
     vm.deterministic = ctx.pool.deterministic;
     vm.steps = frame.steps;
     vm.cancellation = Some(ctx.cancel.clone());
@@ -263,50 +265,49 @@ fn poll_frame(frame: &mut Frame, ctx: &PollContext) -> Result<Option<Wire>, Stri
         .into_iter()
         .map(|(name, v)| (name, Rc::new(RefCell::new(v.value()))))
         .collect::<BTreeMap<_, _>>();
-    let result = (|| loop {
+    let result: Result<Option<Wire>, String> = (|| loop {
         vm.step()?;
         let node = frame
             .graph
             .nodes
             .get(frame.pc)
-            .ok_or("invalid async continuation")?
-            .clone();
+            .ok_or("invalid async continuation")?;
         match node {
             Node::Eval(id, e) => {
-                let value = vm.expr(&e, &mut env)?;
-                put(frame, &mut env, id, value);
+                let value = vm.expr(e, &mut env)?;
+                put(frame, &mut env, *id, value);
                 frame.pc += 1;
             }
             Node::Set(a, b) => {
-                let value = vm.expr(&b, &mut env)?;
-                let place = vm.place(&a, &mut env)?;
-                dispose_cell(&place, a.ty(), &frame.mir);
+                let value = vm.expr(b, &mut env)?;
+                let place = vm.place(a, &mut env)?;
+                dispose_cell(&place, a.ty(), &frame.program.mir);
                 *place.borrow_mut() = value;
                 frame.pc += 1;
             }
             Node::Drop(ids) => {
-                for id in ids.into_iter().rev() {
+                for &id in ids.iter().rev() {
                     let slot = &frame.graph.slots[id];
                     if let Some(value) = env.remove(&slot.name) {
-                        dispose_cell(&value, &slot.ty, &frame.mir);
+                        dispose_cell(&value, &slot.ty, &frame.program.mir);
                     }
                 }
                 frame.pc += 1;
             }
-            Node::Jump(pc) => frame.pc = pc,
+            Node::Jump(pc) => frame.pc = *pc,
             Node::Branch(e, a, b) => {
-                let Value::Bool(test) = vm.expr(&e, &mut env)? else {
+                let Value::Bool(test) = vm.expr(e, &mut env)? else {
                     return Err("invalid async branch".into());
                 };
-                frame.pc = if test { a } else { b };
+                frame.pc = if test { *a } else { *b };
             }
             Node::Return(e) => {
-                let result = Wire::take(vm.expr(&e, &mut env)?)?;
+                let result = Wire::take(vm.expr(e, &mut env)?)?;
                 return Ok(Some(result));
             }
-            Node::Await { input, output } => {
+            Node::Await { input, output, .. } => {
                 let value = env
-                    .get(&frame.graph.slots[input].name)
+                    .get(&frame.graph.slots[*input].name)
                     .ok_or("missing await operand")?
                     .borrow()
                     .clone();
@@ -322,15 +323,15 @@ fn poll_frame(frame: &mut Frame, ctx: &PollContext) -> Result<Option<Wire>, Stri
                         if status < 2 {
                             return Ok(None);
                         }
-                        t.take()?
+                        t.take(&mut vm)?
                     }
                     _ => return Err("invalid await operand".into()),
                 };
-                let slot = &frame.graph.slots[input];
+                let slot = &frame.graph.slots[*input];
                 if let Some(old) = env.remove(&slot.name) {
-                    dispose_cell(&old, &slot.ty, &frame.mir);
+                    dispose_cell(&old, &slot.ty, &frame.program.mir);
                 }
-                put(frame, &mut env, output, value);
+                put(frame, &mut env, *output, value);
                 frame.pc += 1;
             }
         }
@@ -352,7 +353,17 @@ fn poll_frame(frame: &mut Frame, ctx: &PollContext) -> Result<Option<Wire>, Stri
         }
         Err(e) => {
             clean(frame, &mut env);
-            Err(e)
+            let diagnostic = ctx.failure.get_or_init(|| {
+                vm.failure.take().unwrap_or_else(|| {
+                    let f = &program.mir.unit.functions[frame.graph.function];
+                    let line = frame.graph.nodes.get(frame.pc).map_or(f.line, |node| node.line(f));
+                    let cause = e.strip_prefix("task failed: ").unwrap_or(&e);
+                    let message = format!("task failed [async {} {} L{line}] {cause}", f.name, f.source.id);
+                    Arc::new(Diagnostic::error(DiagnosticKind::RuntimeError, Some(line), message)
+                        .in_source(&f.source))
+                })
+            });
+            Err(diagnostic.message.clone())
         }
     }
 }
