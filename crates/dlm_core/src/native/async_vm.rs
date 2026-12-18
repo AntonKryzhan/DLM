@@ -301,6 +301,7 @@ fn poll_frame(frame: &mut Frame, ctx: &PollContext) -> Result<Option<Wire>, Stri
                 };
                 frame.pc = if test { *a } else { *b };
             }
+            Node::ReturnUnit(_) => return Ok(Some(Wire::Unit)),
             Node::Return(e) => {
                 let result = Wire::take(vm.expr(e, &mut env)?)?;
                 return Ok(Some(result));

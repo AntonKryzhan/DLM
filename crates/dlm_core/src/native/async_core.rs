@@ -17,6 +17,7 @@ pub(super) enum Node {
     Jump(usize),
     Await { input: usize, output: usize, line: usize },
     Return(Expr),
+    ReturnUnit(usize),
 }
 #[derive(Debug, Clone)]
 pub(super) struct Graph {
@@ -310,17 +311,12 @@ impl Builder<'_> {
                 let _ = id;
                 self.drop_temps(temps);
             }
-            Stmt::Return(e, line) => {
-                let mut temps = Vec::new();
-                let value = e
-                    .as_ref()
-                    .map(|e| self.expr(e, &mut temps))
-                    .unwrap_or(Expr {
-                        op: Op::Call("zero".into(), vec![Ty::Unit], vec![]),
-                        ty: Some(Ty::Unit),
-                        line: *line,
-                    });
+            Stmt::Return(Some(e), _) => {
+                let value = self.expr(e, &mut Vec::new());
                 self.emit(Node::Return(value));
+            }
+            Stmt::Return(None, line) => {
+                self.emit(Node::ReturnUnit(*line));
             }
             Stmt::If(c, a, b) => {
                 let mut temps = Vec::new();
@@ -470,11 +466,7 @@ pub(super) fn lower(function: usize, unit: &Unit, symbols: &Symbols) -> Result<G
     }
     b.block(body);
     if f.ret == Ty::Unit {
-        b.emit(Node::Return(Expr {
-            op: Op::Call("zero".into(), vec![Ty::Unit], vec![]),
-            ty: Some(Ty::Unit),
-            line: f.line,
-        }));
+        b.emit(Node::ReturnUnit(f.line));
     }
     b.graph.optimize(f, unit, symbols)?;
     Ok(b.graph)

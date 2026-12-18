@@ -6,14 +6,14 @@ impl Node {
     pub(in crate::native) fn line(&self, f: &Function) -> usize {
         match self {
             Node::Eval(_, e) | Node::Set(e, _) | Node::Branch(e, ..) | Node::Return(e) => e.line,
-            Node::Await { line, .. } => *line,
+            Node::Await { line, .. } | Node::ReturnUnit(line) => *line,
             Node::Drop(_) | Node::Jump(_) => f.line,
         }
     }
 
     fn successors(&self, pc: usize) -> [Option<usize>; 2] {
         match self {
-            Node::Return(_) => [None, None],
+            Node::Return(_) | Node::ReturnUnit(_) => [None, None],
             Node::Jump(to) => [Some(*to), None],
             Node::Branch(e, yes, no) => match e.op {
                 Op::Bool(true) => [Some(*yes), None],
@@ -223,6 +223,11 @@ impl Verifier<'_> {
                 live.clear(*input);
                 live.set(*output);
             }
+            Node::ReturnUnit(_) => {
+                if self.function.ret != Ty::Unit {
+                    return Err("return type mismatch");
+                }
+            }
             Node::Return(e) => {
                 if !check::compatible(self.expr(e, live)?, &self.function.ret) {
                     return Err("return type mismatch");
@@ -362,6 +367,7 @@ impl Graph {
                 Node::Await { input, output, .. } => {
                     writeln!(out, "await slot_{input} -> slot_{output}")
                 }
+                Node::ReturnUnit(_) => writeln!(out, "return Unit"),
                 Node::Return(e) => writeln!(out, "return {}", e.ty().name()),
             }
             .unwrap();
@@ -527,6 +533,8 @@ mod tests {
             ty: Some(Ty::Scalar(Scalar::U64)),
             line: 3,
         };
+        g.nodes[1] = Node::ReturnUnit(3);
+        reject(&unit, &g, "return type mismatch");
         g.nodes[1] = Node::Return(number.clone());
         reject(&unit, &g, "return type mismatch");
         g.nodes[0] = Node::Branch(number.clone(), 1, 1);

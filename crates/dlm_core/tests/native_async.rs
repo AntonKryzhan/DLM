@@ -621,3 +621,24 @@ native {
     assert_eq!(&full, diagnostic);
     std::fs::remove_dir_all(d).unwrap();
 }
+
+#[test]
+fn async_bare_returns_do_not_call_a_record_named_zero() {
+    both(
+        r#"
+record zero repr(C) { n: U64; }
+async fn stop() -> Unit {
+    let local: Buffer<U64> = buffer<U64>(8);
+    await yield_now();
+    assert(len(&local) == USize(8));
+    return;
+}
+async fn main() -> Unit {
+    let value: zero = zero(U64(42));
+    await stop();
+    print(value.n);
+}
+"#,
+        "42",
+    );
+}

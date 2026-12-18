@@ -161,8 +161,9 @@ fn async_functions(m: &Mir, plan: &ExecutionPlan) -> String {
                     };
                     writeln!(out,"{wait}{drop_dst}frame->{}=*({c}*)frame->{}->result;memset(frame->{}->result,0,sizeof({c}));frame->active[{output}]=true;{}(&frame->{});frame->active[{input}]=false;frame->pc={};continue;",dst.name,src.name,src.name,drop_name(&src.ty),src.name,pc+1).unwrap();
                 }
-                Node::Return(value) => {
-                    writeln!(out,"frame->result={};frame->result_active=true;{result_retain}{drops}dn_boundary_end(&guard,0);return true;",e.expr(value)).unwrap();
+                Node::Return(_) | Node::ReturnUnit(_) => {
+                    let value = if let Node::Return(value) = node { e.expr(value) } else { "0".into() };
+                    writeln!(out,"frame->result={value};frame->result_active=true;{result_retain}{drops}dn_boundary_end(&guard,0);return true;").unwrap();
                 }
             }
             out.push_str("}\n");
