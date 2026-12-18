@@ -59,6 +59,7 @@ class FrameRelay:
   for worker in self.workers:worker.join(2)
 class UdpRelay:
  def __init__(self,backend,seed):
+  self.blackout_until=0.0
   self.socket=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);self.socket.bind(('127.0.0.1',0));self.socket.settimeout(.005);self.address='127.0.0.1:%d'%self.socket.getsockname()[1];host,port=backend.rsplit(':',1);self.backend=(host,int(port));self.front=None;self.loss=0.;self.reorder=0.;self.delay=0.;self.stop=threading.Event();self.received=0;self.dropped=0;self.moved=0;self.random=random.Random(seed);self.pending=[]
   def run():
    while not self.stop.is_set():
@@ -71,7 +72,7 @@ class UdpRelay:
      if peer==self.backend:target=self.front
      else:self.front=peer;target=self.backend
      if target is None:continue
-     if self.random.random()<self.loss:self.dropped+=1;continue
+     if time.monotonic()<self.blackout_until or self.random.random()<self.loss:self.dropped+=1;continue
      extra=.015 if self.random.random()<self.reorder else 0.
      if extra:self.moved+=1
      if self.delay or extra:self.pending.append((time.monotonic()+self.delay+extra,data,target))
@@ -98,8 +99,8 @@ class ContinuityTests(unittest.TestCase):
  def tearDownClass(cls):base.GatewayTests.tearDownClass.__func__(cls)
  def listeners(self,handle):
   output=C.create_string_buffer(2048);r=self.server_listeners(handle,output,2048);self.assertEqual(r.status,0);return[tuple(v.split(',',1))for v in output.raw[:r.copied].decode().splitlines()]
- def pool_text(self,paths,source='*',costs=None):
-  text=f'identity={self.client_identity}\nhostname=localhost\nca={self.fixtures/"quic-test-ca.pem"}\npeer={self.server_root}\nmin_hold_ms=0\nprobe_ms=60000\npath_max_age_ms=60000\ntimeout_ms=3000\n'
+ def pool_text(self,paths,source='*',costs=None,timeout_ms=3000):
+  text=f'identity={self.client_identity}\nhostname=localhost\nca={self.fixtures/"quic-test-ca.pem"}\npeer={self.server_root}\nmin_hold_ms=0\nprobe_ms=60000\npath_max_age_ms=60000\ntimeout_ms={timeout_ms}\n'
   for i,(kind,address)in enumerate(paths):text+=f'path={kind},{address},{source},loopback,local,local,local,{costs[i]if costs else i*100}\n'
   return text
  def pool(self,text):
@@ -143,6 +144,23 @@ class ContinuityTests(unittest.TestCase):
   _,address=self.start(self.server_text(spool=True));pool=self.pool(self.pool_text([('tls',address)]));data=b'authenticated';desc=self.make_descriptor(data);bad=Descriptor.from_buffer_copy(bytes(desc));bad.digest[0]^=1;self.assertEqual(self.pool_upload(pool,bad,data,len(data)).status,12);desc.expires=int(time.time())-1;self.assertEqual(self.pool_upload(pool,desc,data,len(data)).status,4);self.assertEqual(self.pool_statistics(pool).committed_bytes,0)
  def test_models_are_checked_and_runtime_proofs_remain_pending(self):
   r=self.command('continuity-model','--output',self.path/'model.json');self.assertEqual(r['status'],'PASS');self.assertEqual(r['false_committed_acks'],0);self.assertEqual(r['ownership_kernel']['states'],11);self.assertFalse(r['runtime_equivalence_proved']);self.assertGreater(r['delivery_states'],0)
+ def test_datagram_control_recovers_before_short_request_deadline(self):
+  if not os.environ.get('DLM_LIBQUIC'):self.fail('pinned QUIC provider is required')
+  handle,_=self.start(self.server_text(kind='quic-datagram',spool=True))
+  relay=UdpRelay(self.listeners(handle)[0][1],14805)
+  self.addCleanup(relay.close)
+  pool=self.pool(self.pool_text([('quic-datagram',relay.address)],timeout_ms=450))
+  self.assertEqual(self.pool_refresh(pool).status,0)
+  data=b'control recovery'
+  desc=self.make_descriptor(data)
+  relay.blackout_until=time.monotonic()+.150
+  receipt=self.pool_upload(pool,desc,data,len(data))
+  self.assertGreater(relay.dropped,0)
+  self.assertEqual((receipt.status,receipt.state),(0,4))
+  output=C.create_string_buffer(len(data))
+  result=self.pool_download(pool,desc,output,len(data))
+  self.assertEqual(result.status,0)
+  self.assertEqual(output.raw[:result.copied],data)
  def test_real_quic_loss_reorder_delay_matrix(self):
   if not os.environ.get('DLM_LIBQUIC'):self.fail('pinned QUIC provider is required')
   handle,_=self.start(self.server_text(kind='quic-datagram',spool=True));backend=self.listeners(handle)[0][1]

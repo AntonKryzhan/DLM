@@ -123,6 +123,13 @@ pub struct PathMetrics {
     pub ready: u32,
     pub last_error: i32,
 }
+impl PathMetrics {
+    fn retry_delay(&self) -> Duration {
+        Duration::from_micros(
+            (self.rtt_us * 3 + self.jitter_us * 4 + 20000).clamp(50000, 2000000),
+        )
+    }
+}
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
 pub struct PoolStatistics {
@@ -678,11 +685,12 @@ impl Pool {
                 Ok(i) => i,
                 Err(_) => return Err(last),
             };
+            let retry = self.paths[index].metric.retry_delay();
             match self.paths[index]
                 .client
                 .as_mut()
                 .unwrap()
-                .request(operation, body)
+                .request_with_datagram_retry(operation, body, retry)
             {
                 Ok(v) => return Ok(v),
                 Err(e) if e.message == "gateway request rejected" => return Err(e),
@@ -969,12 +977,7 @@ impl Pool {
                             "delivery path retry budget exhausted",
                         )?;
                     }
-                    let rto = Duration::from_micros(
-                        (self.paths[task.path].metric.rtt_us * 3
-                            + self.paths[task.path].metric.jitter_us * 4
-                            + 20000)
-                            .clamp(50000, 2000000),
-                    );
+                    let rto = self.paths[task.path].metric.retry_delay();
                     if task.sent.count_ones() as usize >= task.packets.len()
                         && task.last.elapsed() >= rto
                     {

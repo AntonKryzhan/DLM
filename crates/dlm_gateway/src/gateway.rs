@@ -916,6 +916,14 @@ impl Client {
         self.session.minor
     }
     pub(crate) fn request(&mut self, operation: u32, body: &[u8]) -> Result<Reply> {
+        self.request_with_datagram_retry(operation, body, Duration::from_millis(500))
+    }
+    pub(crate) fn request_with_datagram_retry(
+        &mut self,
+        operation: u32,
+        body: &[u8],
+        retry: Duration,
+    ) -> Result<Reply> {
         if let Some(relay) = &self.relay {
             relay.check()?;
         }
@@ -932,7 +940,7 @@ impl Client {
         plain.extend_from_slice(&operation.to_be_bytes());
         plain.extend_from_slice(body);
         let wire = self.session.encode(protocol::REQUEST, &plain)?;
-        match self.exchange_request(id, &wire) {
+        match self.exchange_request(id, &wire, retry) {
             Ok(reply) => {
                 self.next = next;
                 reply
@@ -943,12 +951,14 @@ impl Client {
             }
         }
     }
-    fn exchange_request(&mut self, id: u64, wire: &[u8]) -> Result<Result<Reply>> {
+    fn exchange_request(&mut self, id: u64, wire: &[u8], retry: Duration) -> Result<Result<Reply>> {
         let end = deadline(self.timeout)?;
+        let ceiling = Duration::from_millis(500);
+        let mut retry = retry.clamp(Duration::from_millis(100), ceiling);
         loop {
             self.session.send_wire(wire, end)?;
             let until = if self.session.channel.kind == Kind::QuicDatagram {
-                end.min(Instant::now() + Duration::from_millis(500))
+                end.min(Instant::now() + retry)
             } else {
                 end
             };
@@ -960,7 +970,10 @@ impl Client {
                             && self.session.channel.kind == Kind::QuicDatagram
                             && Instant::now() < end =>
                     {
-                        break
+                        // Keep the same request ID and bytes for the server's reply cache.
+                        // Only the wait interval grows. The request deadline is fixed.
+                        retry = (retry + retry / 2).min(ceiling);
+                        break;
                     }
                     Err(e) => return Err(e),
                 };
