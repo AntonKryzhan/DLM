@@ -36,7 +36,9 @@ pub struct Journal {
 }
 impl Drop for Journal {
     fn drop(&mut self) {
-        crypto::wipe(&mut self.key)
+        crypto::wipe(&mut self.key);
+        // A concurrent fork can keep a duplicate descriptor alive until exec.
+        let _ = self._lock.unlock();
     }
 }
 impl Journal {
@@ -369,4 +371,24 @@ impl From<io::ErrorKind> for Error {
     fn from(_: io::ErrorKind) -> Self {
         Error::new(5, "journal I/O failure")
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn journal_reopens_while_a_duplicate_descriptor_is_alive() {
+    let path = std::env::temp_dir().join(format!(
+        "dlm-journal-{}",
+        hex(&crypto::random::<16>().unwrap())
+    ));
+    fs::create_dir(&path).unwrap();
+    let open = || Journal::open(&path, [5; 32], 1024, 2);
+    let first = open().unwrap();
+    let inherited = first._lock.try_clone().unwrap();
+    assert_eq!(open().err().unwrap().code, 7);
+    drop(first);
+    let second = open().unwrap();
+    drop(inherited);
+    assert_eq!(open().err().unwrap().code, 7);
+    drop(second);
+    fs::remove_dir_all(path).unwrap();
 }
