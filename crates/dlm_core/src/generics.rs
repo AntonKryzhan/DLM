@@ -396,40 +396,53 @@ impl Subst<'_> {
     }
 }
 
-/// Instance names used by an expression or a type string.
-fn names_in_type(s: &str, out: &mut Vec<String>) {
+// Discovery is scoped to the requesting theory. The same instance name can
+// resolve to different templates or class implementations in different theories.
+struct InstanceUses<'a> {
+    seen: &'a mut BTreeSet<String>,
+    names: Vec<String>,
+}
+
+impl InstanceUses<'_> {
+    fn visit(&mut self, name: &str) {
+        if !name.contains(INSTANCE_SEPARATOR) || self.seen.contains(name) {
+            return;
+        }
+        let Some((_, args)) = demangle(name) else { return };
+        self.seen.insert(name.to_string());
+        self.names.push(name.to_string());
+        if name.len() <= MAX_INSTANCE_NAME_BYTES {
+            for arg in args {
+                names_in_type(&arg, self);
+            }
+        }
+    }
+}
+
+fn names_in_type(s: &str, out: &mut InstanceUses<'_>) {
+    if !s.contains(INSTANCE_SEPARATOR) && !s.contains('<') {
+        return;
+    }
     if let Ok(t) = parse_ordinary_type(s) {
         t.map_records(&mut |r| {
             if let OrdinaryType::Record(n) = r {
-                if demangle(n).is_some() {
-                    out.push(n.clone());
-                }
-                if let Some((_, args)) = demangle(n) {
-                    for a in args {
-                        names_in_type(&a, out);
-                    }
-                }
+                out.visit(n);
             }
             Some(r.clone())
         });
     }
 }
 
-fn names_in_expr(e: &Expr, out: &mut Vec<String>) {
+fn names_in_expr(e: &Expr, out: &mut InstanceUses<'_>) {
     match &e.kind {
         ExprKind::Ident(n) => {
-            if demangle(n).is_some() {
-                out.push(n.clone());
-            }
-            if n.contains('<') || demangle(n).is_some() {
+            out.visit(n);
+            if n.contains('<') {
                 names_in_type(n, out);
             }
         }
         ExprKind::Call { name, args } => {
-            if demangle(name).is_some() {
-                out.push(name.clone());
-                names_in_type(name, out);
-            }
+            out.visit(name);
             args.iter().for_each(|a| names_in_expr(a, out));
         }
         ExprKind::Lambda { params, body } => {
@@ -453,7 +466,7 @@ fn names_in_expr(e: &Expr, out: &mut Vec<String>) {
     }
 }
 
-fn names_in_item(item: &TheoryItem, out: &mut Vec<String>) {
+fn names_in_item(item: &TheoryItem, out: &mut InstanceUses<'_>) {
     match item {
         TheoryItem::Fn(f) => {
             f.params.iter().for_each(|p| names_in_type(&p.ty, out));
@@ -575,11 +588,16 @@ pub fn expand_program(program: &mut Program) -> Vec<Diagnostic> {
         .iter()
         .map(|(t, &(mi, _))| (t.clone(), program.modules[mi].source.id))
         .collect();
+    let mut discovered = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut visibility = BTreeMap::<String, BTreeMap<String, bool>>::new();
     let mut count = 0usize;
     'expand: while let Some((theory, item)) = work.pop() {
-        let mut names = Vec::new();
-        names_in_item(&item, &mut names);
-        for n in names {
+        let mut uses = InstanceUses {
+            seen: discovered.entry(theory.clone()).or_default(),
+            names: Vec::new(),
+        };
+        names_in_item(&item, &mut uses);
+        for n in uses.names {
             if n.len() > MAX_INSTANCE_NAME_BYTES {
                 let line = match &item {
                     TheoryItem::Fn(f) => f.line,
@@ -668,10 +686,11 @@ pub fn expand_program(program: &mut Program) -> Vec<Diagnostic> {
                 .iter()
                 .flatten()
                 .any(|b| !BOUNDS.contains(&b.as_str()));
+            let visible_types = visibility.entry(template_theory.clone()).or_default();
             let shared = !class_bound
                 && args
                     .iter()
-                    .all(|a| type_visible(&sigs, &template_theory, &ty(a)));
+                    .all(|a| type_visible(&sigs, &template_theory, &ty(a), visible_types));
             let owner = if shared {
                 template_theory.clone()
             } else {
@@ -1357,17 +1376,28 @@ pub fn infer_type_arguments(program: &mut Program) -> Vec<Diagnostic> {
 }
 
 /// v0.111: every record named by `t` is visible from `theory` (directly or as an instance of a visible template).
-fn type_visible(sigs: &Sigs, theory: &str, t: &OrdinaryType) -> bool {
+fn type_visible(
+    sigs: &Sigs,
+    theory: &str,
+    t: &OrdinaryType,
+    cache: &mut BTreeMap<String, bool>,
+) -> bool {
     let mut ok = true;
     t.map_records(&mut |r| {
         if let OrdinaryType::Record(n) = r {
-            ok &= match sigs.record(theory, n) {
-                Some((_, params)) => params.is_empty(),
-                None => demangle(n).is_some_and(|(h, args)| {
-                    sigs.record(theory, &h).is_some()
-                        && args.iter().all(|a| type_visible(sigs, theory, &ty(a)))
-                }),
-            };
+            if let Some(&visible) = cache.get(n) {
+                ok &= visible;
+            } else {
+                let visible = match sigs.record(theory, n) {
+                    Some((_, params)) => params.is_empty(),
+                    None => demangle(n).is_some_and(|(h, args)| {
+                        sigs.record(theory, &h).is_some()
+                            && args.iter().all(|a| type_visible(sigs, theory, &ty(a), cache))
+                    }),
+                };
+                cache.insert(n.clone(), visible);
+                ok &= visible;
+            }
         }
         Some(r.clone())
     });

@@ -412,3 +412,54 @@ fn single_module_runtime_uses_the_instances_checked_by_the_module_api() {
     let program = Program::single(module);
     assert_eq!(direct, Runtime::new().run_program(&program).unwrap().output);
 }
+
+#[test]
+fn instance_discovery_distinguishes_theories_and_visits_type_only_uses() {
+    let source = r#"module test.scope
+theory Left {
+    record Box<T>(left: T)
+    record Holder(a: Box<Nat>, b: Box<Nat>)
+    fn same<T>(x: T) -> T = x
+    print_line(nat_to_text(same<Nat>(1)))
+}
+theory Right {
+    record Box<T>(right: T)
+    record Other(a: Box<Nat>)
+    fn same<T>(x: T) -> T = x
+    print_line(nat_to_text(same<Nat>(2)))
+}
+"#;
+    let p = Program::single(parse_module(source).unwrap());
+    assert!(p.generic_diagnostics.is_empty(), "{:?}", p.generic_diagnostics);
+    let mut fields = Vec::new();
+    for item in &p.root().items {
+        let ModuleItem::Theory(t) = item else { continue };
+        let mut functions = 0;
+        for it in &t.items {
+            match it {
+                TheoryItem::Record(r) if r.name == "Box__of__Nat" => fields.push(r.fields[0].name.as_str()),
+                TheoryItem::Fn(f) if f.name == "same__of__Nat" => functions += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(functions, 1);
+    }
+    assert_eq!(fields, ["left", "right"]);
+    assert_eq!(both(&p, "scope"), ["1", "2"]);
+}
+
+#[test]
+fn nested_instance_dependencies_are_discovered_once_in_first_use_order() {
+    let p = single(r#"    record Box<T>(value: T)
+    fn keep<T>(x: T) -> T = x
+    fn first(x: Box<Box<Nat>>) -> Nat = field(field(keep<Box<Box<Nat>>>(x), value), value)
+    fn again(x: Box<Box<Nat>>) -> Nat = first(keep<Box<Box<Nat>>>(x))
+    print_line(nat_to_text(again(Box<Box<Nat>>(Box<Nat>(42)))))"#);
+    let ModuleItem::Theory(t) = &p.root().items[0] else { panic!("missing theory") };
+    let records: Vec<_> = t.items.iter().filter_map(|it| match it {
+        TheoryItem::Record(r) => Some(r.name.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(records, ["Box__of__Nat", "Box__of__Record_lBox_u_uof_u_uNat_r"]);
+    assert_eq!(both(&p, "nested"), ["42"]);
+}

@@ -390,6 +390,15 @@ REVIEWED_ASYNC_CFG_UPDATES = {
 }
 
 
+REVIEWED_RESOLVED_GENERICS_UPDATES = {
+    "crates/dlm_core/src/generics.rs": (
+        REVIEWED_MATH_UPDATES["crates/dlm_core/src/generics.rs"][0],
+        "b38ab7c808ff4980f1d1a330510819783efd1e3eb46bb2bd2fc468f5c7eea291",
+        "Deduplicate generic dependencies by requesting theory and memoize record visibility per template owner. Keep expansion limits and instance spelling unchanged.",
+    ),
+}
+
+
 # The ordering is deliberate: historical reasons remain stable, including
 # entries whose successor is also explicitly reviewed.
 REVIEWED_UPDATE_GROUPS = (
@@ -405,6 +414,7 @@ REVIEWED_UPDATE_GROUPS = (
     (REVIEWED_ASYNC_CLOSE_UPDATES, None),
     (REVIEWED_NATIVE_BOUNDARY_UPDATES, None),
     (REVIEWED_ASYNC_CFG_UPDATES, None),
+    (REVIEWED_RESOLVED_GENERICS_UPDATES, None),
 )
 
 
