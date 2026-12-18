@@ -86,7 +86,7 @@ static void dnc_execute(dn_task *task) {
  dn_current = &boundary;
  dn_fp_begin(&boundary);
  volatile bool failed = false, ready = true;
- if (setjmp(jump) == 0) {
+ if (DN_SETJMP(jump) == 0) {
   if (cancelled) dnc_dispose_task_value(task);
   else if (polling) ready = task->poll(task->data);
   else task->run(task->data);

@@ -1325,7 +1325,7 @@ impl Emitter<'_> {
         let g = self.tmp();
         let j = self.tmp();
         self.guards[index] = Some(g.clone());
-        format!("dn_boundary {g}={{0}};jmp_buf {j};{g}.jump=&{j};{g}.previous=dn_current;{g}.foreign_marker=dn_foreign_context;dn_current=&{g};if(setjmp({j})){{dn_current={g}.previous;{}dn_boundary_end(&{g},1);dn_raise();}}\n",self.drop_scope(index))
+        format!("dn_boundary {g}={{0}};jmp_buf {j};{g}.jump=&{j};{g}.previous=dn_current;{g}.foreign_marker=dn_foreign_context;dn_current=&{g};if(DN_SETJMP({j})){{dn_current={g}.previous;{}dn_boundary_end(&{g},1);dn_raise();}}\n",self.drop_scope(index))
     }
     fn block(&mut self, b: &[Stmt]) -> String {
         let previous_intervals = self.intervals.clone();
@@ -1716,7 +1716,7 @@ pub fn emit(m: &Mir, executable: bool) -> String {
                     cname(&f.name)
                 )
             };
-            writeln!(out,"{visibility} {} {{\n if(!dn_enter()){{{fail}}} dn_boundary dn_b={{0}};jmp_buf dn_jump;dn_b.jump=&dn_jump;dn_b.previous=dn_current;dn_b.foreign_marker=dn_foreign_context;dn_current=&dn_b;dn_fp_begin(&dn_b);if(!dn_b.previous)dn_error=NULL;\n if(setjmp(dn_jump)){{dn_boundary_end(&dn_b,1);dn_leave();{fail}}}\n {invoke}\n}}",abi_signature(f,&s)).unwrap();
+            writeln!(out,"{visibility} {} {{\n if(!dn_enter()){{{fail}}} dn_boundary dn_b={{0}};jmp_buf dn_jump;dn_b.jump=&dn_jump;dn_b.previous=dn_current;dn_b.foreign_marker=dn_foreign_context;dn_current=&dn_b;dn_fp_begin(&dn_b);if(!dn_b.previous)dn_error=NULL;\n if(DN_SETJMP(dn_jump)){{dn_boundary_end(&dn_b,1);dn_leave();{fail}}}\n {invoke}\n}}",abi_signature(f,&s)).unwrap();
         }
     }
     for r in &m.unit.records {
@@ -1744,7 +1744,7 @@ pub fn emit(m: &Mir, executable: bool) -> String {
             let begin=if os {"dno_process_begin(argc,argv);"}else{""};
             let end=if os {"dno_process_end();"}else{""};
             let execute=if f.ret==Ty::Unit {format!("(void){call};int status=0;")}else{format!("int status={call};")};
-            out.push_str(&format!("{signature}{{(void)dlm_native_thread_init();dn_boundary b={{0}};jmp_buf dn_jump;b.jump=&dn_jump;b.foreign_marker=dn_foreign_context;dn_current=&b;dn_fp_begin(&b);if(setjmp(dn_jump)){{dn_boundary_end(&b,1);{end}fprintf(stderr,\"DLM native error: %s\\n\",dn_error);return 1;}}{begin}{execute}{end}dn_boundary_end(&b,0);(void)dlm_native_runtime_shutdown();return status;}}\n"));
+            out.push_str(&format!("{signature}{{(void)dlm_native_thread_init();dn_boundary b={{0}};jmp_buf dn_jump;b.jump=&dn_jump;b.foreign_marker=dn_foreign_context;dn_current=&b;dn_fp_begin(&b);if(DN_SETJMP(dn_jump)){{dn_boundary_end(&b,1);{end}fprintf(stderr,\"DLM native error: %s\\n\",dn_error);return 1;}}{begin}{execute}{end}dn_boundary_end(&b,0);(void)dlm_native_runtime_shutdown();return status;}}\n"));
         } else {
             out.push_str("int main(void){return 0;}\n");
         }

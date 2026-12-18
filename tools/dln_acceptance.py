@@ -257,9 +257,16 @@ def acceptance(args):
         log = output / step['log'] if step.get('log') else None
         if log is not None and log.is_file():
             with log.open('rb') as stream:
-                stream.seek(max(0, log.stat().st_size - 8192))
+                # Preserve the first traceback as well as teardown failures.
+                size = log.stat().st_size
+                if size > 16384:
+                    head = stream.read(8192).decode('utf-8', errors='replace')
+                    for line in head.splitlines()[:80]:
+                        print('  | ' + line, flush=True)
+                    print('  | ... full output in ' + log.name, flush=True)
+                    stream.seek(-8192, os.SEEK_END)
                 tail = stream.read().decode('utf-8', errors='replace')
-            for line in tail.splitlines()[-40:]:
+            for line in tail.splitlines():
                 print('  | ' + line, flush=True)
     print(status + ': ' + str(path), flush=True)
     return 0 if status == 'PASS' else 3 if status == 'INCOMPLETE' else 1

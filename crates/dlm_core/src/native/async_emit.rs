@@ -79,7 +79,7 @@ fn async_functions(m: &Mir) -> String {
             String::new()
         };
         writeln!(out,"typedef struct dn_async_frame_{n}{{size_t pc;bool active[{}],result_active;{fields}{result} result;}}dn_async_frame_{n};\nstatic void dn_async_drop_{n}(void*raw){{dn_async_frame_{n}*frame=raw;{result_drop}{drops}}}",g.slots.len().max(1)).unwrap();
-        writeln!(out,"static bool dn_async_poll_{n}(void*raw){{dn_async_frame_{n}*frame=raw;dn_boundary guard={{0}};jmp_buf jump;guard.jump=&jump;guard.previous=dn_current;guard.foreign_marker=dn_foreign_context;dn_current=&guard;if(setjmp(jump)){{dn_current=guard.previous;dn_async_drop_{n}(frame);dn_boundary_end(&guard,1);dn_raise();}}for(;;){{switch(frame->pc){{").unwrap();
+        writeln!(out,"static bool dn_async_poll_{n}(void*raw){{dn_async_frame_{n}*frame=raw;dn_boundary guard={{0}};jmp_buf jump;guard.jump=&jump;guard.previous=dn_current;guard.foreign_marker=dn_foreign_context;dn_current=&guard;if(DN_SETJMP(jump)){{dn_current=guard.previous;dn_async_drop_{n}(frame);dn_boundary_end(&guard,1);dn_raise();}}for(;;){{switch(frame->pc){{").unwrap();
         let mut e = Emitter {
             mir: m,
             temp: 0,

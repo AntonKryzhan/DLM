@@ -145,7 +145,7 @@ static LRESULT dn_ui_call_host(WNDPROC proc,HWND h,UINT m,WPARAM wp,LPARAM lp){
 }
 static LRESULT CALLBACK dvw_proc(HWND h,UINT m,WPARAM wp,LPARAM lp){
  if(!dn_enter())return DefWindowProcW(h,m,wp,lp);dn_boundary b={0};jmp_buf jump;b.jump=&jump;b.previous=dn_current;b.foreign_marker=dn_foreign_context;dn_current=&b;dn_fp_begin(&b);
- if(setjmp(jump)){dn_boundary_end(&b,1);dn_leave();return 0;}
+ if(DN_SETJMP(jump)){dn_boundary_end(&b,1);dn_leave();return 0;}
  dn_ui_guard guard;dn_ui_begin(&guard);dvw_win *x=dvw_by_hwnd(h);if(x&&x->gpu)dn_ui_save_gl(&guard);LRESULT result=dn_legacy_proc(h,m,wp,lp);dn_ui_end(&guard);dn_boundary_end(&b,0);dn_leave();return result;
 }
 #endif

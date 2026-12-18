@@ -209,11 +209,47 @@ class QuicTests(unittest.TestCase):
             p.until(lambda:self.api.stats(p.handle,p.connection).state==5 and any(isinstance(e,ConnectionTerminated) for e in p.peer_events))
             self.assertTrue(any(isinstance(e,ConnectionTerminated) and e.error_code==321 for e in p.peer_events));self.assertTrue(any(e.kind==6 for e,_ in p.dlm_events))
             self.assertEqual(self.api.forget(p.handle,p.connection).status,0);self.assertEqual(self.api.stats(p.handle,p.connection).status,4);self.assertEqual(self.api.stats(p.handle,0).connections,0);p.close()
+    def check_atomic_cancellation(self,p):
+        create=self.api.dlm_net_cancel_new
+        signal=self.api.dlm_net_cancel_signal
+        close=self.api.dlm_net_cancel_close
+        create.restype,create.argtypes=C.c_void_p,[]
+        signal.restype=close.restype=None
+        signal.argtypes=close.argtypes=[C.c_void_p]
+        flag=create();self.assertTrue(flag)
+        cancelled=threading.Event()
+        def interrupt():
+            signal(flag)
+            cancelled.set()
+        timer=threading.Timer(0.03,interrupt)
+        try:
+            timer.start()
+            start=time.monotonic()
+            deadline=start+5
+            while True:
+                # A late ACK or a queued datagram can legitimately win a poll.
+                remaining=deadline-time.monotonic()
+                self.assertGreater(remaining,0)
+                result=self.api.poll(p.handle,max(1,int(remaining*1000)),flag)
+                if result.status!=0:break
+                p.dlm_events.extend(p.events())
+            self.assertEqual(result.status,9)
+            self.assertTrue(cancelled.wait(0.5))
+            self.assertLess(time.monotonic()-start,0.5)
+            self.assertEqual(self.api.poll(p.handle,0,flag).status,9)
+        finally:
+            timer.cancel()
+            if timer.ident is not None:timer.join()
+            close(flag)
     def test_cross_thread_atomic_cancellation(self):
+        # No peer traffic: the timer must interrupt an outstanding wait.
+        self.check_atomic_cancellation(Pair(self,dlm_server=True))
+    def test_cross_thread_cancellation_after_network_progress(self):
         p=Pair(self).ready()
-        for _ in range(20):p.step()
-        create,signal,close=self.api.dlm_net_cancel_new,self.api.dlm_net_cancel_signal,self.api.dlm_net_cancel_close;create.restype,create.argtypes=C.c_void_p,[];signal.argtypes=close.argtypes=[C.c_void_p];flag=create();self.assertTrue(flag);result=[]
-        worker=threading.Thread(target=lambda:result.append(self.api.poll(p.handle,5000,flag).status));worker.start();time.sleep(0.03);signal(flag);worker.join(0.5);self.assertFalse(worker.is_alive());self.assertEqual(result,[9]);close(flag)
+        p.peer.send_datagram_frame(b'before cancel')
+        p.until(lambda:self.api.stats(p.handle,0).events>0,ack=False)
+        self.check_atomic_cancellation(p)
+        self.assertIn(b'before cancel',[data for event,data in p.dlm_events if event.kind==5])
     def test_invalid_configuration_missing_credentials(self):
         for config in (Config.default(connections=0),Config.default(streams=1),Config.default(events=1),Config.default(memory=1024),Config.default(window=32),Config.default(handshake_ms=11000)):
             r=self.api.open(address(),False,base.Text.of('p'),base.Text.of(''),base.Text.of(''),config);self.assertEqual((r.status,r.handle),(4,None))

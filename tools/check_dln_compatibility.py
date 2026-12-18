@@ -337,6 +337,25 @@ REVIEWED_ASYNC_CLOSE_UPDATES = {
 }
 
 
+REVIEWED_NATIVE_BOUNDARY_UPDATES = {
+    "crates/dlm_core/src/native/runtime.c": (
+        REVIEWED_SIMD_UPDATES["crates/dlm_core/src/native/runtime.c"][0],
+        "9d517d6e9cdb381fc87badbce8611fd21c971cba09941cefecbce4a8911d9ee3",
+        "Use a private MinGW x64 non-SEH save point for explicit DLM cleanup",
+    ),
+    "crates/dlm_core/src/native/emit.rs": (
+        REVIEWED_ASYNC_CLOSE_UPDATES["crates/dlm_core/src/native/emit.rs"][0],
+        "721e12ac73589a2bc038da91c07df4f26b14348e3733d0a8e3d2b5ba60ee1635",
+        "Use the native save point at executable, export and ownership boundaries",
+    ),
+    "crates/dlm_core/src/native/window.c": (
+        REVIEWED_REALTIME_UPDATES["crates/dlm_core/src/native/window.c"][0],
+        "d5d1411b5b4a6b46c47bb97349aa2bc0c2647a6370a8004277f26923057aed0e",
+        "Use the native save point in the Win32 callback",
+    ),
+}
+
+
 # The ordering is deliberate: historical reasons remain stable, including
 # entries whose successor is also explicitly reviewed.
 REVIEWED_UPDATE_GROUPS = (
@@ -350,6 +369,7 @@ REVIEWED_UPDATE_GROUPS = (
     (REVIEWED_SIMD_UPDATES, None),
     (REVIEWED_ARRAY_UPDATES, None),
     (REVIEWED_ASYNC_CLOSE_UPDATES, None),
+    (REVIEWED_NATIVE_BOUNDARY_UPDATES, None),
 )
 
 

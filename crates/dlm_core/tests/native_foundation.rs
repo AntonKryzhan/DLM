@@ -918,6 +918,50 @@ fn checked_integer_errors_match_the_reference() {
 }
 
 #[test]
+fn nested_integer_failure_releases_owners_and_resets_export_boundary() {
+    let m = mir(r#"
+fn step(n:U8)->U8 {
+    let mut xs:Buffer<U8>=buffer<U8>(16);
+    xs[3]=n;
+    return xs[3]+U8(1);
+}
+export fn checked_step(n:U8)->U8 {
+    let outer:Buffer<U64>=buffer<U64>(32);
+    return step(n);
+}
+"#);
+    let d = dir();
+    let source = d.join("checked.c");
+    let mut c = native::emit::emit(&m, false);
+    c.push_str(r#"
+int main(void) {
+    for (unsigned i=0;i<256;i++) {
+        if (checked_step(255)!=0) return 11;
+        const char *error=dlm_native_last_error();
+        if (!error || !strstr(error,"integer overflow")) return 12;
+        if (dlm_native_live_allocations()!=0) return 13;
+        if (checked_step(41)!=42 || dlm_native_last_error()) return 14;
+        if (dlm_native_live_allocations()!=0) return 15;
+    }
+    return dlm_native_runtime_shutdown()?0:16;
+}
+"#);
+    std::fs::write(&source, c).unwrap();
+    let exe = d.join(if cfg!(windows) { "checked.exe" } else { "checked" });
+    let build = Command::new(dlm_core::default_c_compiler())
+        .args(["-std=gnu11", "-O3", "-fomit-frame-pointer"])
+        .arg(&source)
+        .args(["-lm", "-o"])
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = Command::new(exe).output().unwrap();
+    assert!(run.status.success(), "{}: {}", run.status, String::from_utf8_lossy(&run.stderr));
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
 fn assignment_rhs_runs_before_resolving_its_destination() {
     let m = mir(r#"
 fn change(b:&mut Buffer<F64>)->F64{resize(b,8);return 4.0;}

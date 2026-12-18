@@ -44,7 +44,7 @@ fn shared_helpers(m: &Mir) -> String {
             args.push(format!("a{i}"));
         }
         let write = if *write { "true" } else { "false" };
-        writeln!(out,"static {ret} dn_shared_call_{name}(dn_shared_handle*const*handle{params}){{dnc_shared*state=(*handle)->state;dnc_shared_acquire(state,{write});dnc_held held={{state,dnc_held_locks}};dnc_held_locks=&held;dn_boundary guard={{0}};jmp_buf jump;guard.jump=&jump;guard.previous=dn_current;guard.foreign_marker=dn_foreign_context;dn_current=&guard;if(setjmp(jump)){{dn_current=guard.previous;state->retain(state->value);dnc_held_locks=held.previous;dnc_shared_release(state,{write},true);dn_boundary_end(&guard,1);dn_raise();}}{ret} result={}({});state->retain(state->value);dnc_held_locks=held.previous;dnc_shared_release(state,{write},false);dn_boundary_end(&guard,0);return result;}}",cname(name),args.join(",")).unwrap();
+        writeln!(out,"static {ret} dn_shared_call_{name}(dn_shared_handle*const*handle{params}){{dnc_shared*state=(*handle)->state;dnc_shared_acquire(state,{write});dnc_held held={{state,dnc_held_locks}};dnc_held_locks=&held;dn_boundary guard={{0}};jmp_buf jump;guard.jump=&jump;guard.previous=dn_current;guard.foreign_marker=dn_foreign_context;dn_current=&guard;if(DN_SETJMP(jump)){{dn_current=guard.previous;state->retain(state->value);dnc_held_locks=held.previous;dnc_shared_release(state,{write},true);dn_boundary_end(&guard,1);dn_raise();}}{ret} result={}({});state->retain(state->value);dnc_held_locks=held.previous;dnc_shared_release(state,{write},false);dn_boundary_end(&guard,0);return result;}}",cname(name),args.join(",")).unwrap();
     }
     out
 }
