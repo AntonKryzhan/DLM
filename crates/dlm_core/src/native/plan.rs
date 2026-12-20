@@ -85,7 +85,7 @@ impl Symbols {
 pub(super) struct ExecutionPlan {
     pub symbols: Symbols,
     pub ordinary: Option<bridge::Bridge>,
-    graphs: Result<BTreeMap<usize, Arc<Graph>>, Diagnostic>,
+    graphs: Result<Vec<Option<Arc<Graph>>>, Diagnostic>,
 }
 
 impl ExecutionPlan {
@@ -107,10 +107,11 @@ impl ExecutionPlan {
             .functions
             .iter()
             .enumerate()
-            .filter(|(_, f)| f.body.is_some() || f.async_)
-            .map(|(id, _)| {
-                let graph = async_core::lower(id, &m.unit, &symbols)?;
-                Ok((id, Arc::new(graph)))
+            .map(|(id, f)| {
+                if f.body.is_none() && !f.async_ {
+                    return Ok(None);
+                }
+                async_core::lower(id, &m.unit, &symbols).map(|g| Some(Arc::new(g)))
             })
             .collect();
         Self { symbols, ordinary, graphs }
@@ -121,10 +122,11 @@ impl ExecutionPlan {
     }
 
     pub fn graph(&self, name: &str) -> Option<&Arc<Graph>> {
-        self.graphs
-            .as_ref()
-            .ok()?
-            .get(&self.symbols.function_id(name)?)
+        self.graph_by_id(self.symbols.function_id(name)?)
+    }
+
+    pub fn graph_by_id(&self, id: usize) -> Option<&Arc<Graph>> {
+        self.graphs.as_ref().ok()?.get(id)?.as_ref()
     }
 
     pub fn function<'a>(&self, m: &'a Mir, name: &str) -> Option<&'a Function> {

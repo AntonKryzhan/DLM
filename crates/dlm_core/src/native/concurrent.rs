@@ -16,6 +16,10 @@ pub(super) enum Wire {
     F(f64),
     F32(u32),
     Bool(bool),
+    // Internal expression temporaries can outlive a poll. These are owned
+    // strings and verified declaration names, never borrowed host pointers.
+    Text(String),
+    Function(String),
     Unit,
     Null,
     Seq(Vec<Wire>),
@@ -35,6 +39,8 @@ impl Wire {
             Value::F(n) => Self::F(n),
             Value::F32(n) => Self::F32(n),
             Value::Bool(n) => Self::Bool(n),
+            Value::Text(s) => Self::Text(s),
+            Value::Function(name) => Self::Function(name),
             Value::Unit => Self::Unit,
             Value::Null => Self::Null,
             Value::Seq(v) => Self::Seq(
@@ -65,6 +71,8 @@ impl Wire {
             Self::F(v) => Value::F(v),
             Self::F32(v) => Value::F32(v),
             Self::Bool(v) => Value::Bool(v),
+            Self::Text(s) => Value::Text(s),
+            Self::Function(name) => Value::Function(name),
             Self::Unit => Value::Unit,
             Self::Null => Value::Null,
             Self::Seq(v) => Value::Seq(std::rc::Rc::new(std::cell::RefCell::new(

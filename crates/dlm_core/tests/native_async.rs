@@ -60,6 +60,86 @@ fn main()->Unit{let result:Buffer<U64>=block_on(output());assert(result[0]==U64(
     );
 }
 #[test]
+fn async_arguments_preserve_text_and_function_temporaries_in_evaluation_order() {
+    both(
+        r#"
+fn label() -> Utf8 { print("first"); return "retained"; }
+fn twice(x: U64) -> U64 { return x + x; }
+fn accept(name: Utf8, callback: FnPtr<U64,U64>, x: U64, y: U64) -> U64 {
+    print(name);
+    return x + y;
+}
+async fn later(x: U64) -> U64 { await yield_now(); print(x); return x; }
+async fn main() -> Unit {
+    let n: U64 = accept(label(), fn_ptr(twice), await later(10), await later(32));
+    print(n);
+    print(accept("", fn_ptr(twice), await later(1), U64(2)));
+}
+"#,
+        "first\n10\n32\nretained\n42\n1\n\n3",
+    );
+    reject(
+        "fn use_ref(a:&U64,b:U64)->U64{return *a+b;}async fn second()->U64{return 1;}async fn main()->Unit{let a:U64=2;print(use_ref(&a,await second()));}",
+        "cannot remain live across await",
+    );
+}
+
+#[test]
+fn suspended_slots_survive_repeated_polls_mutation_and_early_returns() {
+    both(
+        r#"
+fn add(x: &mut U64) -> Unit { *x = *x + U64(1); }
+async fn choose(input: Buffer<U64>, flag: Bool) -> Buffer<U64> {
+    let mut slot_0: Buffer<U64> = move input;
+    let other: Buffer<U64> = buffer<U64>(0);
+    for index in 0..24 {
+        await yield_now();
+        if index == USize(4) { continue; }
+        if index == USize(16) { break; }
+    }
+    if !flag { return move other; }
+    add(&mut slot_0[4095]);
+    await yield_now();
+    add(&mut slot_0[4095]);
+    return move slot_0;
+}
+async fn main() -> Unit {
+    let mut values: Buffer<U64> = buffer<U64>(4096);
+    values[4095] = U64(40);
+    let task: Task<Buffer<U64>> = spawn_child(choose(move values, true));
+    let result: Buffer<U64> = await move task;
+    print(result[4095]);
+    let empty: Buffer<U64> = await choose(move result, false);
+    assert(len(&empty) == USize(0));
+}
+"#,
+        "42",
+    );
+}
+
+#[test]
+fn suspended_untouched_owners_are_released_on_block_exit_before_next_poll() {
+    both(
+        r#"
+async fn check(tx: Sender<U64>) -> Unit {
+    let rx: Receiver<U64> = channel_receiver(&tx);
+    {
+        let last: Sender<U64> = move tx;
+        await yield_now();
+        assert(receiver_connected(&rx));
+    }
+    assert(!receiver_connected(&rx));
+    await yield_now();
+    assert(!receiver_connected(&rx));
+    print("closed");
+}
+async fn main() -> Unit { await check(channel<U64>(1)); }
+"#,
+        "closed",
+    );
+}
+
+#[test]
 fn async_receive_or_drains_queue_and_returns_owned_fallback_on_close() {
     both(
         r#"

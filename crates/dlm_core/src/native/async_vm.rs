@@ -15,8 +15,16 @@ struct Frame {
     program: Arc<SharedProgram>,
     graph: Arc<Graph>,
     pc: usize,
-    values: BTreeMap<String, Wire>,
+    values: Vec<Option<Wire>>,
     steps: u64,
+}
+impl Drop for Frame {
+    fn drop(&mut self) {
+        // Cancellation can drop a suspended frame without polling it again.
+        for value in self.values.iter_mut().rev() {
+            *value = None;
+        }
+    }
 }
 enum State {
     Function(Frame),
@@ -84,11 +92,15 @@ impl PollContext {
     }
 }
 impl Future {
-    pub(super) fn function(program: Arc<SharedProgram>, f: &Function, args: Vec<Value>) -> Result<Arc<Self>, String> {
-        let graph = program.plan.graph(&f.name).ok_or("missing async graph")?.clone();
-        let mut values = BTreeMap::new();
+    pub(super) fn function(program: Arc<SharedProgram>, id: usize, args: Vec<Value>) -> Result<Arc<Self>, String> {
+        let graph = program.plan.graph_by_id(id).ok_or("missing async graph")?.clone();
+        // A lazy future only owns its arguments until it is actually polled.
+        let mut values = Vec::with_capacity(graph.parameters.len());
         for (id, value) in graph.parameters.iter().zip(args) {
-            values.insert(graph.slots[*id].name.clone(), Wire::take(value)?);
+            if *id >= values.len() {
+                values.resize_with(*id + 1, || None);
+            }
+            values[*id] = Some(Wire::take(value)?);
         }
         Ok(Arc::new(Self {
             state: Mutex::new(State::Function(Frame {
@@ -239,20 +251,76 @@ impl Future {
         }
     }
 }
-pub(super) fn clean(graph: &Graph, mir: &Mir, env: &mut BTreeMap<String, Cell>) {
-    for slot in graph.slots.iter().rev() {
-        if let Some(value) = env.remove(&slot.name) {
-            dispose_cell(&value, &slot.ty, mir);
+// A slot lives either in this thread's cell or in the transferable frame.
+// Reading a suspended slot materializes it once, preserving local aliasing.
+pub(super) struct Locals<'a> {
+    cells: Vec<Option<Cell>>,
+    saved: Option<&'a mut Vec<Option<Wire>>>,
+}
+impl Locals<'_> {
+    pub(super) fn arguments(graph: &Graph, args: Vec<Value>) -> Self {
+        let mut cells = vec![None; graph.slots.len()];
+        for (&id, value) in graph.parameters.iter().zip(args) {
+            cells[id] = Some(Rc::new(RefCell::new(value)));
+        }
+        Self { cells, saved: None }
+    }
+
+    fn resume(saved: &mut Vec<Option<Wire>>, count: usize) -> Locals<'_> {
+        Locals { cells: vec![None; count], saved: Some(saved) }
+    }
+
+    fn get(&mut self, id: usize) -> Option<&Cell> {
+        let cell = self.cells.get_mut(id)?;
+        if cell.is_none() {
+            let value = self.saved.as_mut()?.get_mut(id)?.take()?;
+            *cell = Some(Rc::new(RefCell::new(value.value())));
+        }
+        cell.as_ref()
+    }
+
+    pub(super) fn local(&mut self, name: &str) -> Option<&Cell> {
+        self.get(async_core::slot_index(name)?)
+    }
+
+    fn put(&mut self, graph: &Graph, mir: &Mir, id: usize, value: Value) {
+        if let Some(old) = &self.cells[id] {
+            dispose_cell(old, &graph.slots[id].ty, mir);
+            *old.borrow_mut() = value;
+        } else {
+            if let Some(dst) = self.saved.as_mut().and_then(|v| v.get_mut(id)) {
+                *dst = None;
+            }
+            self.cells[id] = Some(Rc::new(RefCell::new(value)));
         }
     }
-}
-fn put(graph: &Graph, mir: &Mir, env: &mut BTreeMap<String, Cell>, id: usize, value: Value) {
-    let slot = &graph.slots[id];
-    if let Some(old) = env.get(&slot.name) {
-        dispose_cell(old, &slot.ty, mir);
-        *old.borrow_mut() = value;
-    } else {
-        env.insert(slot.name.clone(), Rc::new(RefCell::new(value)));
+
+    fn release(&mut self, graph: &Graph, mir: &Mir, id: usize) {
+        if let Some(cell) = self.cells[id].take() {
+            dispose_cell(&cell, &graph.slots[id].ty, mir);
+        } else if let Some(dst) = self.saved.as_mut().and_then(|v| v.get_mut(id)) {
+            *dst = None;
+        }
+    }
+
+    pub(super) fn clean(&mut self, graph: &Graph, mir: &Mir) {
+        for id in (0..self.cells.len()).rev() {
+            self.release(graph, mir, id);
+        }
+    }
+
+    fn suspend(&mut self) -> Result<(), String> {
+        let saved = self.saved.as_mut().ok_or("missing async frame")?;
+        for (id, cell) in self.cells.iter_mut().enumerate() {
+            if let Some(cell) = cell.take() {
+                if id >= saved.len() {
+                    saved.resize_with(id + 1, || None);
+                }
+                debug_assert!(saved[id].is_none());
+                saved[id] = Some(Wire::take(cell.replace(Value::Null))?);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -262,7 +330,7 @@ pub(super) fn execute(
     vm: &mut Vm<'_>,
     graph: &Graph,
     pc: &mut usize,
-    env: &mut BTreeMap<String, Cell>,
+    env: &mut Locals<'_>,
     ctx: Option<&PollContext>,
 ) -> Result<Option<Value>, String> {
     loop {
@@ -271,7 +339,7 @@ pub(super) fn execute(
         match node {
             Node::Eval(id, e) => {
                 let value = vm.expr(e, env)?;
-                put(graph, vm.mir, env, *id, value);
+                env.put(graph, vm.mir, *id, value);
                 *pc += 1;
             }
             Node::Discard(e) => {
@@ -287,10 +355,7 @@ pub(super) fn execute(
             }
             Node::Drop(ids) => {
                 for &id in ids.iter().rev() {
-                    let slot = &graph.slots[id];
-                    if let Some(value) = env.remove(&slot.name) {
-                        dispose_cell(&value, &slot.ty, vm.mir);
-                    }
+                    env.release(graph, vm.mir, id);
                 }
                 *pc += 1;
             }
@@ -309,7 +374,7 @@ pub(super) fn execute(
             Node::Await { input, output, .. } => {
                 let ctx = ctx.ok_or("suspension outside async function")?;
                 let value = env
-                    .get(&graph.slots[*input].name)
+                    .get(*input)
                     .ok_or("missing await operand")?
                     .borrow()
                     .clone();
@@ -329,11 +394,8 @@ pub(super) fn execute(
                     }
                     _ => return Err("invalid await operand".into()),
                 };
-                let slot = &graph.slots[*input];
-                if let Some(old) = env.remove(&slot.name) {
-                    dispose_cell(&old, &slot.ty, vm.mir);
-                }
-                put(graph, vm.mir, env, *output, value);
+                env.release(graph, vm.mir, *input);
+                env.put(graph, vm.mir, *output, value);
                 *pc += 1;
             }
         }
@@ -347,29 +409,22 @@ fn poll_frame(frame: &mut Frame, ctx: &PollContext) -> Result<Option<Wire>, Stri
     vm.cancellation = Some(ctx.cancel.clone());
     vm.task_pool = Some(ctx.pool.clone());
     vm.task_output = Some(ctx.output.clone());
-    let mut env = std::mem::take(&mut frame.values)
-        .into_iter()
-        .map(|(name, v)| (name, Rc::new(RefCell::new(v.value()))))
-        .collect::<BTreeMap<_, _>>();
+    let mut env = Locals::resume(&mut frame.values, frame.graph.slots.len());
     let result = execute(&mut vm, &frame.graph, &mut frame.pc, &mut env, Some(ctx))
-        .and_then(|value| value.map(Wire::take).transpose());
+        .and_then(|value| match value {
+            Some(value) => Wire::take(value).map(Some),
+            None => env.suspend().map(|()| None),
+        });
     frame.steps = vm.steps;
     ctx.output.lock().unwrap().extend(vm.output);
     match result {
-        Ok(None) => {
-            for (name, value) in env {
-                frame
-                    .values
-                    .insert(name, Wire::take(value.replace(Value::Null))?);
-            }
-            Ok(None)
-        }
+        Ok(None) => Ok(None),
         Ok(Some(value)) => {
-            clean(&frame.graph, &program.mir, &mut env);
+            env.clean(&frame.graph, &program.mir);
             Ok(Some(value))
         }
         Err(e) => {
-            clean(&frame.graph, &program.mir, &mut env);
+            env.clean(&frame.graph, &program.mir);
             let diagnostic = ctx.failure.get_or_init(|| {
                 vm.failure.take().unwrap_or_else(|| {
                     let f = &program.mir.unit.functions[frame.graph.function];
@@ -382,5 +437,50 @@ fn poll_frame(frame: &mut Frame, ctx: &PollContext) -> Result<Option<Wire>, Stri
             });
             Err(diagnostic.message.clone())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polling_does_not_unpack_untouched_values_or_lose_local_aliases() {
+        let data = vec![Wire::U(42)];
+        let original = data.as_ptr();
+        let mut saved = vec![Some(Wire::Seq(data)), Some(Wire::U(3))];
+        for _ in 0..32 {
+            let mut locals = Locals::resume(&mut saved, 64);
+            let first = locals.get(1).unwrap().clone();
+            assert!(Rc::ptr_eq(&first, locals.local("slot_1").unwrap()));
+            let Value::U(n) = *first.borrow() else { panic!() };
+            *first.borrow_mut() = Value::U(n + 1);
+            assert!(locals.cells[0].is_none());
+            assert!(locals.get(2).is_none());
+            locals.suspend().unwrap();
+            assert!(matches!(&saved[0], Some(Wire::Seq(v)) if v.as_ptr() == original));
+        }
+        assert!(matches!(saved[1], Some(Wire::U(35))));
+        assert_eq!(saved.len(), 2);
+    }
+
+    #[test]
+    fn lazy_future_only_reserves_arguments_before_polling() {
+        let module = crate::parse_module(r#"module test.lazy
+native {
+    async fn work(x: U64) -> U64 {
+        let y: U64 = x + U64(1);
+        await yield_now();
+        let z: U64 = y + U64(1);
+        return z;
+    }
+}"#).unwrap();
+        let program = SharedProgram::checked(&Program::single(module)).unwrap();
+        let future = Future::function(program, 0, vec![Value::U(40)]).unwrap();
+        let state = future.state.lock().unwrap();
+        let State::Function(frame) = &*state else { panic!() };
+        assert!(frame.graph.slots.len() > 3);
+        assert_eq!(frame.values.capacity(), 1);
+        assert!(matches!(frame.values.as_slice(), [Some(Wire::U(40))]));
     }
 }

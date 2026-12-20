@@ -269,37 +269,36 @@ impl<'a> Vm<'a> {
         }
     }
     pub fn call(&mut self, name: &str, args: Vec<Value>) -> Result<Value, String> {
-        let f = self.plan.function(self.mir, name)
+        let id = self.plan.symbols.function_id(name)
             .ok_or_else(|| format!("unknown native function {name}"))?;
-        self.call_function(f, args)
+        self.call_function(id, args)
     }
-    fn call_function(&mut self, f: &Function, args: Vec<Value>) -> Result<Value, String> {
+    fn call_function(&mut self, id: usize, args: Vec<Value>) -> Result<Value, String> {
         self.step()?;
         if self.depth >= 1024 {
             return Err("native interpreter call depth exceeded".into());
         }
+        let f = &self.mir.unit.functions[id];
         let name = &f.name;
         if f.params.len() != args.len() {
             return Err("native argument arity mismatch".into());
         }
         self.plan.verify().map_err(|d| d.message)?;
         if f.async_ {
-            return Ok(Value::Future(super::async_vm::Future::function(self.share(), f, args)?));
+            return Ok(Value::Future(super::async_vm::Future::function(self.share(), id, args)?));
         }
         if f.ordinary.is_some() {
             return super::bridge::call(self, f, args);
         }
-        let graph = self.plan.graph(name).cloned().ok_or_else(|| {
+        let graph = self.plan.graph_by_id(id).cloned().ok_or_else(|| {
             format!("foreign function {name} requires a native host; use dlm build")
         })?;
-        let mut env = graph.parameters.iter().zip(args)
-            .map(|(&id, value)| (graph.slots[id].name.clone(), cell(value)))
-            .collect();
+        let mut env = async_vm::Locals::arguments(&graph, args);
         self.depth += 1;
         let mut pc = 0;
         let result = async_vm::execute(self, &graph, &mut pc, &mut env, None)
             .and_then(|v| v.ok_or_else(|| "unexpected native suspension".to_string()));
-        async_vm::clean(&graph, self.mir, &mut env);
+        env.clean(&graph, self.mir);
         self.depth -= 1;
         self.flush_tasks();
         if result.is_ok() {
@@ -362,10 +361,10 @@ impl<'a> Vm<'a> {
             _ => v.clone(),
         }
     }
-    pub(super) fn place(&mut self, e: &Expr, env: &mut BTreeMap<String, Cell>) -> Result<Cell, String> {
+    pub(super) fn place(&mut self, e: &Expr, env: &mut async_vm::Locals<'_>) -> Result<Cell, String> {
         match &e.op {
             Op::Name(n) => env
-                .get(n)
+                .local(n)
                 .cloned()
                 .ok_or_else(|| format!("unknown native local {n}")),
             Op::Field(a, n) => {
@@ -425,7 +424,7 @@ impl<'a> Vm<'a> {
             _ => Err("not dense storage".into()),
         }
     }
-    pub(super) fn expr(&mut self, e: &Expr, env: &mut BTreeMap<String, Cell>) -> Result<Value, String> {
+    pub(super) fn expr(&mut self, e: &Expr, env: &mut async_vm::Locals<'_>) -> Result<Value, String> {
         self.step()?;
         match &e.op {
             Op::Await(_) => unreachable!("await is lowered to a suspension graph"),
@@ -453,7 +452,7 @@ impl<'a> Vm<'a> {
                 if let Some(order) = super::atomic_vm::AtomicValue::ordering_literal(n) {
                     return Ok(Value::U(order));
                 }
-                Ok(self.copy_value(&env.get(n).ok_or("unknown local")?.borrow(), e.ty()))
+                Ok(self.copy_value(&env.local(n).ok_or("unknown local")?.borrow(), e.ty()))
             }
             Op::Borrow(a, _) => Ok(Value::Ref(self.place(a, env)?)),
             Op::Move(a) => {
@@ -579,7 +578,7 @@ impl<'a> Vm<'a> {
                     values.push(self.expr(a, env)?);
                 }
                 match target {
-                    Target::Function(id) => self.call_function(&self.mir.unit.functions[id], values),
+                    Target::Function(id) => self.call_function(id, values),
                     Target::Record(id) => Ok(Value::Record(
                         self.mir.unit.records[id].fields.iter().zip(values)
                             .map(|((n, _), v)| (n.clone(), cell(v))).collect(),

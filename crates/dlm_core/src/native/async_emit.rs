@@ -44,27 +44,31 @@ fn async_functions(m: &Mir, plan: &ExecutionPlan) -> String {
         let n = &f.name;
         let result = c_type(&f.ret);
         let mut fields = String::new();
-        let mut drops = String::new();
         let mut retains = String::new();
+        let mut flags = vec![None; g.slots.len()];
+        let mut owners = 0;
         for (i, slot) in g.slots.iter().enumerate() {
             write!(fields, "{} {};", c_type(&slot.ty), slot.name).unwrap();
             if check::owned(&slot.ty, &m.unit.records) {
-                drops = format!(
-                    "if(frame->active[{i}]){{{}(&frame->{});frame->active[{i}]=false;}}{drops}",
-                    drop_name(&slot.ty),
-                    slot.name
-                );
+                flags[i] = Some(owners);
                 write!(
                     retains,
-                    "if(frame->active[{i}]){}(&frame->{});",
+                    "if(frame->active[{owners}]){}(&frame->{});",
                     retain_name(&slot.ty),
                     slot.name
                 )
                 .unwrap();
-            } else {
-                write!(drops, "frame->active[{i}]=false;").unwrap();
+                owners += 1;
             }
         }
+        let activate = |id: usize| flags[id].map_or_else(String::new, |flag| {
+            format!("frame->active[{flag}]=true;")
+        });
+        let release = |id: usize| flags[id].map_or_else(String::new, |flag| {
+            let slot = &g.slots[id];
+            format!("if(frame->active[{flag}]){{frame->active[{flag}]=false;{}(&frame->{});}}",
+                drop_name(&slot.ty), slot.name)
+        });
         let result_drop = if check::owned(&f.ret, &m.unit.records) {
             format!(
                 "if(frame->result_active){{{}(&frame->result);frame->result_active=false;}}",
@@ -78,7 +82,12 @@ fn async_functions(m: &Mir, plan: &ExecutionPlan) -> String {
         } else {
             String::new()
         };
-        writeln!(out,"typedef struct dn_async_frame_{n}{{size_t pc;bool active[{}],result_active;{fields}{result} result;}}dn_async_frame_{n};\nstatic void dn_async_drop_{n}(void*raw){{dn_async_frame_{n}*frame=raw;{result_drop}{drops}}}",g.slots.len().max(1)).unwrap();
+        writeln!(out,"typedef struct dn_async_frame_{n}{{size_t pc;bool active[{}],result_active;{fields}{result} result;}}dn_async_frame_{n};",owners.max(1)).unwrap();
+        writeln!(out,"static void dn_async_clear_{n}(dn_async_frame_{n}*frame){{(void)frame;").unwrap();
+        for id in (0..g.slots.len()).rev() {
+            out.push_str(&release(id));
+        }
+        writeln!(out,"}}\nstatic void dn_async_drop_{n}(void*raw){{dn_async_frame_{n}*frame=raw;{result_drop}dn_async_clear_{n}(frame);}}").unwrap();
         let lines = g.nodes.iter().map(|node| node.line(f).to_string()).collect::<Vec<_>>().join(",");
         let file = f.source.id.raw();
         writeln!(out,"static const size_t dn_async_lines_{n}[]={{{lines}}};").unwrap();
@@ -103,21 +112,11 @@ fn async_functions(m: &Mir, plan: &ExecutionPlan) -> String {
                     let slot = &g.slots[*id];
                     let c = c_type(&slot.ty);
                     let value = e.expr(value);
-                    let drop = if check::owned(&slot.ty, &m.unit.records) {
-                        format!(
-                            "if(frame->active[{id}]){}(&frame->{});",
-                            drop_name(&slot.ty),
-                            slot.name
-                        )
-                    } else {
-                        String::new()
-                    };
-                    let retain = if check::owned(&slot.ty, &m.unit.records) {
-                        format!("{}(&frame->{});", retain_name(&slot.ty), slot.name)
-                    } else {
-                        String::new()
-                    };
-                    writeln!(out,"{c} next={value};{drop}frame->{}=next;frame->active[{id}]=true;{retain}frame->pc={};continue;",slot.name,pc+1).unwrap();
+                    write!(out,"{c} next={value};{}frame->{}=next;",release(*id),slot.name).unwrap();
+                    if flags[*id].is_some() {
+                        write!(out,"{}{}(&frame->{});",activate(*id),retain_name(&slot.ty),slot.name).unwrap();
+                    }
+                    writeln!(out,"frame->pc={};continue;",pc+1).unwrap();
                 }
                 Node::Discard(value) => {
                     writeln!(out, "(void)({});frame->pc={};continue;", e.expr(value), pc + 1).unwrap();
@@ -128,17 +127,7 @@ fn async_functions(m: &Mir, plan: &ExecutionPlan) -> String {
                 }
                 Node::Drop(ids) => {
                     for id in ids.iter().rev() {
-                        let slot = &g.slots[*id];
-                        if check::owned(&slot.ty, &m.unit.records) {
-                            writeln!(
-                                out,
-                                "if(frame->active[{id}]){{{}(&frame->{});}}",
-                                drop_name(&slot.ty),
-                                slot.name
-                            )
-                            .unwrap();
-                        }
-                        writeln!(out, "frame->active[{id}]=false;").unwrap();
+                        out.push_str(&release(*id));
                     }
                     writeln!(out, "frame->pc={};continue;", pc + 1).unwrap();
                 }
@@ -153,20 +142,12 @@ fn async_functions(m: &Mir, plan: &ExecutionPlan) -> String {
                     let dst = &g.slots[*output];
                     let c = c_type(&dst.ty);
                     let wait=match &src.ty{Ty::Future(_)=>format!("if(!dn_future_poll(frame->{}))goto pending;",src.name),Ty::Task(_)=>format!("unsigned status=dn_task_poll_ready(frame->{});if(status<2)goto pending;if(status!=2)dn_fail(dnc_task_error(frame->{},status));",src.name,src.name),_=>unreachable!()};
-                    let drop_dst = if check::owned(&dst.ty, &m.unit.records) {
-                        format!(
-                            "if(frame->active[{output}]){}(&frame->{});",
-                            drop_name(&dst.ty),
-                            dst.name
-                        )
-                    } else {
-                        String::new()
-                    };
-                    writeln!(out,"{wait}{drop_dst}frame->{}=*({c}*)frame->{}->result;memset(frame->{}->result,0,sizeof({c}));frame->active[{output}]=true;{}(&frame->{});frame->active[{input}]=false;frame->pc={};continue;",dst.name,src.name,src.name,drop_name(&src.ty),src.name,pc+1).unwrap();
+                    writeln!(out,"{wait}{}frame->{}=*({c}*)frame->{}->result;memset(frame->{}->result,0,sizeof({c}));{}{}frame->pc={};continue;",
+                        release(*output),dst.name,src.name,src.name,activate(*output),release(*input),pc+1).unwrap();
                 }
                 Node::Return(_) | Node::ReturnUnit(_) => {
                     let value = if let Node::Return(value) = node { e.expr(value) } else { "0".into() };
-                    writeln!(out,"frame->result={value};frame->result_active=true;{result_retain}{drops}dn_boundary_end(&guard,0);return true;").unwrap();
+                    writeln!(out,"frame->result={value};frame->result_active=true;{result_retain}dn_async_clear_{n}(frame);dn_boundary_end(&guard,0);return true;").unwrap();
                 }
             }
             out.push_str("}\n");
@@ -176,12 +157,13 @@ fn async_functions(m: &Mir, plan: &ExecutionPlan) -> String {
             let slot = &g.slots[*id];
             writeln!(
                 out,
-                "frame->{}={};frame->active[{id}]=true;",
+                "frame->{}={};{}",
                 slot.name,
-                local(name)
+                local(name),
+                activate(*id)
             )
             .unwrap();
-            if check::owned(ty, &m.unit.records) {
+            if flags[*id].is_some() {
                 writeln!(out, "{}(&frame->{});", retain_name(ty), slot.name).unwrap();
             }
         }

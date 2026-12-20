@@ -67,14 +67,101 @@ impl Verifier<'_> {
     }
 
     fn local(&self, name: &str, ty: &Ty) -> Check<usize> {
-        let id = name
-            .strip_prefix("slot_")
-            .and_then(|s| s.parse::<usize>().ok())
-            .ok_or("unresolved local")?;
+        let id = slot_index(name).ok_or("unresolved local")?;
         if self.slot(id)? != ty || self.graph.slots[id].name != name {
             return Err("local type or identity mismatch");
         }
         Ok(id)
+    }
+
+    // Callback operands name declarations, not local values. Check the lowered
+    // argument list against that declaration, including runtime-supplied inputs.
+    fn callback(&self, target: Target, name: &str, args: &[Expr], result: &Ty) -> Check<()> {
+        let executor = |e: &Expr| matches!(e.ty(), Ty::Ref(t, _) if **t == Ty::Executor);
+        if target == Target::SpawnFuture {
+            return match (args, result) {
+                ([pool, value], Ty::Task(ret)) if executor(pool)
+                    && matches!(value.ty(), Ty::Future(t) if t == ret) => Ok(()),
+                _ => Err("spawn future signature mismatch"),
+            };
+        }
+        let Some(index) = target.callback() else { return Ok(()) };
+        let operand = args.get(index).ok_or("missing callback")?;
+        let Op::Name(label) = &operand.op else { return Err("unresolved callback") };
+        let id = self.symbols.function_id(label).ok_or("unresolved callback")?;
+        let f = &self.unit.functions[id];
+        let records = &self.unit.records;
+        let signature = |ty: &Ty| matches!(ty, Ty::FnPtr(params, ret)
+            if **ret == f.ret && params.iter().eq(f.params.iter().map(|(_, t)| t)));
+        let threaded = !f.async_ && !f.unsafe_ && f.body.is_some()
+            && f.guarantees.contains("ThreadSafe");
+        let (start, implicit) = match target {
+            Target::FnPtr | Target::Trusted => {
+                let valid = !f.async_ && operand.ty.as_ref().is_some_and(signature)
+                    && f.params.iter().all(|(_, t)| check::abi(t, records))
+                    && check::abi(&f.ret, records);
+                if !valid { return Err("callback declaration signature mismatch"); }
+                if target == Target::FnPtr {
+                    return if args.len() == 1 && signature(result) { Ok(()) }
+                        else { Err("function pointer signature mismatch") };
+                }
+                if f.library.is_none() || result != &f.ret || !args.get(1).is_some_and(|e|
+                    e.ty() == &Ty::RawFnPtr || signature(e.ty()))
+                {
+                    return Err("trusted callback signature mismatch");
+                }
+                (2, 0)
+            }
+            Target::Spawn | Target::Blocking => {
+                if !threaded || !matches!(result, Ty::Task(t) if **t == f.ret)
+                    || !check::sendable(&f.ret, records)
+                    || !f.params.iter().all(|(_, t)| check::sendable(t, records))
+                    || (target == Target::Spawn && !executor(&args[0]))
+                    || (target == Target::Blocking && !self.function.async_)
+                {
+                    return Err("task callback signature mismatch");
+                }
+                (index + 1, 0)
+            }
+            Target::Parallel => {
+                let output = if name == "parallel_for" {
+                    f.ret == Ty::Unit && result == &Ty::Unit
+                } else {
+                    matches!(result, Ty::Buffer(t) if **t == f.ret)
+                };
+                if !output || !check::parallel_callback(f, records) || !executor(&args[0])
+                    || args[1..4].iter().any(|e| e.ty() != &Ty::Scalar(Scalar::USize))
+                {
+                    return Err("parallel callback signature mismatch");
+                }
+                (5, 1)
+            }
+            Target::Lock => {
+                let payload = match args[0].ty() {
+                    Ty::Ref(t, _) => match (name, t.as_ref()) {
+                        ("mutex_with", Ty::Mutex(t)) | ("rw_read" | "rw_write", Ty::RwLock(t)) => t,
+                        _ => return Err("invalid callback lock"),
+                    },
+                    _ => return Err("invalid callback lock"),
+                };
+                if !threaded || result != &f.ret || !check::sendable(result, records)
+                    || !matches!(f.params.first(), Some((_, Ty::Ref(t, mutable)))
+                        if t == payload && *mutable == (name != "rw_read"))
+                {
+                    return Err("lock callback signature mismatch");
+                }
+                (2, 1)
+            }
+            _ => return Err("invalid callback target"),
+        };
+        let params = &f.params[implicit..];
+        let actual = &args[start..];
+        if params.len() != actual.len() || actual.iter().zip(params)
+            .any(|(arg, (_, want))| !check::compatible(arg.ty(), want))
+        {
+            return Err("callback argument mismatch");
+        }
+        Ok(())
     }
 
     fn expr<'a>(&self, e: &'a Expr, live: &mut Live) -> Check<&'a Ty> {
@@ -178,15 +265,8 @@ impl Verifier<'_> {
             Op::Call(name, _, args) => {
                 let target = self.symbols.resolve(name, args);
                 let callback = target.callback();
-                if callback.is_some_and(|id| id >= args.len()) {
-                    return Err("missing callback");
-                }
                 for (i, a) in args.iter().enumerate() {
-                    if callback == Some(i) {
-                        if !matches!(&a.op, Op::Name(n) if self.symbols.function_id(n).is_some()) {
-                            return Err("unresolved callback");
-                        }
-                    } else {
+                    if callback != Some(i) {
                         self.expr(a, live)?;
                     }
                 }
@@ -210,7 +290,10 @@ impl Verifier<'_> {
                         }
                         Some(&record.fields)
                     }
-                    _ => None,
+                    _ => {
+                        self.callback(target, name, args, ty)?;
+                        None
+                    }
                 };
                 if let Some(params) = params {
                     if args.len() != params.len()
@@ -627,6 +710,54 @@ mod tests {
         };
         args.clear();
         reject(&unit, &g, "call argument mismatch");
+    }
+
+    #[test]
+    fn callback_operands_cannot_switch_signature_or_drop_captures() {
+        let module = crate::parse_module(r#"module test.callbacks
+native {
+    async fn run() -> U64 {
+        let task: Task<U64> = spawn_blocking(work, U64(7));
+        return await move task;
+    }
+    fn work(n: U64) -> U64 guarantees(ThreadSafe) { return n; }
+    fn wrong(n: U64) -> Bool guarantees(ThreadSafe) { return true; }
+}"#).unwrap();
+        let unit = check_program(&Program::single(module)).unwrap().unit;
+        let graph = lower(0, &unit, &Symbols::new(&unit)).unwrap();
+        for (case, reason) in [(0, "task callback signature"), (1, "callback argument"),
+            (2, "unresolved callback"), (3, "missing callback")] {
+            let mut bad = graph.clone();
+            let args = bad.nodes.iter_mut().find_map(|node| match node {
+                Node::Eval(_, Expr { op: Op::Call(n, _, args), .. }) if n == "spawn_blocking" => Some(args),
+                _ => None,
+            }).unwrap();
+            match case {
+                0 => args[0].op = Op::Name("wrong".into()),
+                1 => args.truncate(1),
+                2 => args[0].op = Op::Name("slot_0".into()),
+                _ => args.clear(),
+            }
+            reject(&unit, &bad, reason);
+        }
+    }
+
+    #[test]
+    fn callback_pointer_must_match_both_the_declaration_and_the_result_slot() {
+        let module = crate::parse_module(r#"module test.pointers
+native {
+    fn main() -> Unit { let f: FnPtr<U64,U64> = fn_ptr(work); }
+    fn work(n: U64) -> U64 { return n; }
+}"#).unwrap();
+        let unit = check_program(&Program::single(module)).unwrap().unit;
+        let mut graph = lower(0, &unit, &Symbols::new(&unit)).unwrap();
+        let mut bad = graph.clone();
+        let Node::Eval(_, Expr { op: Op::Call(_, _, args), .. }) = &mut bad.nodes[0] else { panic!() };
+        args[0].ty = None;
+        reject(&unit, &bad, "callback declaration signature");
+        let Node::Eval(_, call) = &mut graph.nodes[0] else { panic!() };
+        call.ty = Some(Ty::FnPtr(vec![Ty::Bool], Box::new(Ty::Bool)));
+        reject(&unit, &graph, "function pointer signature");
     }
 
     #[test]

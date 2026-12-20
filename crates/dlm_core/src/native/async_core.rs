@@ -8,6 +8,9 @@ pub(super) struct Slot {
     pub name: String,
     pub ty: Ty,
 }
+pub(super) fn slot_index(name: &str) -> Option<usize> {
+    name.strip_prefix("slot_")?.parse().ok()
+}
 #[derive(Debug, Clone)]
 pub(super) enum Node {
     Eval(usize, Expr),

@@ -453,6 +453,15 @@ REVIEWED_LITERAL_UPDATES = {
 }
 
 
+REVIEWED_VM_SLOT_UPDATES = {
+    "crates/dlm_core/src/native/vm.rs": (
+        REVIEWED_LITERAL_UPDATES["crates/dlm_core/src/native/vm.rs"][0],
+        "e51979091442484d8f8d13b6b0633f4cb09aa32b56ca4d8f9ff48b711c0059da",
+        "Use declaration indices and the checked graph's local slots without changing network operations or the C ABI.",
+    ),
+}
+
+
 # The ordering is deliberate: historical reasons remain stable, including
 # entries whose successor is also explicitly reviewed.
 REVIEWED_UPDATE_GROUPS = (
@@ -471,6 +480,7 @@ REVIEWED_UPDATE_GROUPS = (
     (REVIEWED_RESOLVED_GENERICS_UPDATES, None),
     (REVIEWED_SYNC_CFG_UPDATES, None),
     (REVIEWED_LITERAL_UPDATES, "Borrow native numeric literals without separators and share separator handling across checking, emission and execution."),
+    (REVIEWED_VM_SLOT_UPDATES, None),
 )
 
 

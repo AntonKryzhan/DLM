@@ -74,6 +74,8 @@ impl Wire {
             Self::F(v) => Self::F(*v),
             Self::F32(v) => Self::F32(*v),
             Self::Bool(v) => Self::Bool(*v),
+            Self::Text(s) => Self::Text(s.clone()),
+            Self::Function(name) => Self::Function(name.clone()),
             Self::Unit => Self::Unit,
             Self::Null => Self::Null,
             Self::Seq(values) => Self::Seq(values.iter().map(Self::duplicate).collect()),
