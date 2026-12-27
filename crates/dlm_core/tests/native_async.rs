@@ -85,6 +85,72 @@ async fn main() -> Unit {
 }
 
 #[test]
+fn suspension_tracks_unconsumed_owners_on_all_paths_and_in_saved_arguments() {
+    let prelude = r#"
+fn finish(p: &mut U64) -> Unit guarantees(NoUnwind) {}
+fn resource_arg(r: Resource<U64,finish>, x: U64) -> U64 { return x; }
+fn consume(r: Resource<U64,finish>) -> Bool { return true; }
+async fn later() -> U64 { await yield_now(); return 42; }
+"#;
+    for body in [
+        "return resource_arg(resource(U64(1)),await later());",
+        "let r:Resource<U64,finish>=resource(U64(1));return resource_arg(move r,await later());",
+        "let r:Resource<U64,finish>=resource(U64(1));if flag{resource_close(move r);}return await later();",
+        "let r:Resource<U64,finish>=resource(U64(1));if flag{}else{resource_close(move r);}return await later();",
+        "let r:Resource<U64,finish>=resource(U64(1));let v:Bool=flag&&consume(move r);return await later();",
+        "let r:Resource<U64,finish>=resource(U64(1));let v:Bool=flag||consume(move r);return await later();",
+    ] {
+        reject(
+            &format!("{prelude} async fn run(flag:Bool)->U64{{{body}}}"),
+            "non-transferable local or temporary cannot remain live across await",
+        );
+    }
+    both(
+        &format!(r#"{prelude}
+async fn run(flag: Bool) -> U64 {{
+    let r: Resource<U64,finish> = resource(U64(5));
+    if flag {{ resource_close(move r); }} else {{ consume(move r); }}
+    let s: Resource<U64,finish> = resource(U64(6));
+    assert(true && consume(move s));
+    return await later();
+}}
+async fn main() -> Unit {{ print(await run(false)); print(await run(true)); }}
+"#),
+        "42\n42",
+    );
+}
+
+#[test]
+fn saved_arguments_end_nested_loans_before_the_next_suspension() {
+    both(
+        r#"
+record Label repr(C) { text: Utf8; transform: FnPtr<U64,U64>; }
+fn twice(x: U64) -> U64 { return x + x; }
+fn read(x: U64, y: &U64) -> U64 { return x + *y; }
+fn equal(x: U64, y: &U64) -> Bool { return x == *y; }
+fn combine(label: Label, a: U64, b: U64) -> U64 { print(label.text); return a + b; }
+async fn later(x: U64) -> U64 { await yield_now(); return x; }
+async fn main() -> Unit {
+    let v: U64 = 10;
+    let total: U64 = combine(Label("nested",fn_ptr(twice)),read(await later(12),&v),await later(20));
+    assert(equal(await later(10),&v) && (await later(42)) == total);
+    assert(equal(await later(9),&v) || (await later(42)) == total);
+    print(total);
+}
+"#,
+        "nested\n42",
+    );
+    reject(
+        "async fn invalid(x: Utf8)->Unit{print(x);}",
+        "owned Send-safe",
+    );
+    reject(
+        "async fn invalid(x: FnPtr<U64,U64>)->Unit{}",
+        "owned Send-safe",
+    );
+}
+
+#[test]
 fn suspended_slots_survive_repeated_polls_mutation_and_early_returns() {
     both(
         r#"

@@ -778,9 +778,10 @@ impl Emitter<'_> {
         self.temp += 1;
         format!("dn_tmp_{n}")
     }
-    fn seq(&mut self, args: &[Expr]) -> (String, Vec<String>) {
+    fn seq<'a>(&mut self, args: impl IntoIterator<Item = &'a Expr>) -> (String, Vec<String>) {
         let mut p = String::new();
-        let mut names = Vec::new();
+        let args = args.into_iter();
+        let mut names = Vec::with_capacity(args.size_hint().0);
         for a in args {
             let n = self.tmp();
             let v = self.expr(a);
@@ -851,7 +852,7 @@ impl Emitter<'_> {
                     // outer arithmetic of a proved affine index.
                     if let Op::Binary(op, lhs, rhs) = &i.op {
                         if matches!(op.as_str(), "+" | "-" | "*") {
-                            let (p, v) = self.seq(&[(**lhs).clone(), (**rhs).clone()]);
+                            let (p, v) = self.seq([lhs.as_ref(), rhs.as_ref()]);
                             format!("({{ {p}({} {op} {}); }})", v[0], v[1])
                         } else { self.expr(i) }
                     } else { self.expr(i) }
@@ -901,7 +902,14 @@ impl Emitter<'_> {
                         }
                     )
                 } else {
-                    format!("(({c})({v}ULL))")
+                    // DLM has decimal and hexadecimal integers, never implicit octal.
+                    let digits = if v.starts_with("0x") || v.starts_with("0X") {
+                        v.as_ref()
+                    } else {
+                        v.trim_start_matches('0')
+                    };
+                    let digits = if digits.is_empty() { "0" } else { digits };
+                    format!("(({c})({digits}ULL))")
                 }
             }
             Op::Bool(v) => usize::from(*v).to_string(),
@@ -960,7 +968,7 @@ impl Emitter<'_> {
                 }
                 let proven = self.range_proofs && *e.ty() == Ty::Scalar(Scalar::USize)
                     && check::usize_binary_interval(op, a, b, &self.intervals).is_some();
-                let (p, v) = self.seq(&[(**a).clone(), (**b).clone()]);
+                let (p, v) = self.seq([a.as_ref(), b.as_ref()]);
                 let (a, b) = (&v[0], &v[1]);
                 let s = match e.ty() {
                     Ty::Scalar(s) => Some(*s),

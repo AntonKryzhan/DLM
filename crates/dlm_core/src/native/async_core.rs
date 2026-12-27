@@ -109,6 +109,15 @@ impl Builder<'_> {
         self.emit(Node::Eval(id, e));
         id
     }
+    // Keep the computed operand, but end its internal argument lifetimes
+    // before another operand can suspend (e.g. read(await a(), &x), await b()).
+    fn save_expr(&mut self, e: &Expr, temps: &mut Vec<usize>) -> usize {
+        let mut inputs = Vec::new();
+        let value = self.expr(e, &mut inputs);
+        let id = self.save(value, temps);
+        self.drop_temps(inputs);
+        id
+    }
     fn renamed(&self, e: &Expr) -> Expr {
         let mut e = e.clone();
         self.rename(&mut e);
@@ -149,22 +158,43 @@ impl Builder<'_> {
         }
     }
     fn place(&mut self, e: &Expr, temps: &mut Vec<usize>) -> Expr {
-        let mut e = e.clone();
-        e.op = match &e.op {
-            Op::Name(_) => return self.renamed(&e),
-            Op::Field(a, n) => Op::Field(Box::new(self.place(a, temps)), n.clone()),
-            Op::Index(a, b) => Op::Index(
-                Box::new(self.place(a, temps)),
-                Box::new(self.expr(b, temps)),
-            ),
-            Op::IndexProven(a, b) => Op::IndexProven(
-                Box::new(self.place(a, temps)),
-                Box::new(self.expr(b, temps)),
-            ),
-            Op::Unary(n, a) if n == "*" => Op::Unary(n.clone(), Box::new(self.expr(a, temps))),
-            _ => return self.expr(&e, temps),
+        self.project(e, temps, false)
+    }
+    fn project(&mut self, e: &Expr, temps: &mut Vec<usize>, before_await: bool) -> Expr {
+        let op = match &e.op {
+            Op::Name(_) => return self.renamed(e),
+            Op::Field(a, n) => Op::Field(Box::new(self.project(a, temps, before_await)), n.clone()),
+            Op::Index(a, b) | Op::IndexProven(a, b) => {
+                let waits = suspends(b);
+                let base = Box::new(self.project(a, temps, before_await || waits));
+                let index = if before_await && !matches!(b.op, Op::Number(_) | Op::Name(_)) {
+                    let id = self.save_expr(b, temps);
+                    self.value(id, b.line)
+                } else {
+                    self.expr(b, temps)
+                };
+                if matches!(e.op, Op::IndexProven(..)) && !waits {
+                    Op::IndexProven(base, Box::new(index))
+                } else {
+                    Op::Index(base, Box::new(index))
+                }
+            }
+            Op::Unary(n, a) if n == "*" => {
+                Op::Unary(n.clone(), Box::new(self.project(a, temps, before_await)))
+            }
+            _ => return self.expr(e, temps),
         };
-        e
+        let place = Expr { op, line: e.line, ty: e.ty.clone() };
+        if before_await && matches!(place.op, Op::Index(..)) {
+            // Validate each prefix before the next index runs. Carry only the
+            // indices into the continuation, never an address into the frame.
+            self.emit(Node::Discard(Expr {
+                op: Op::Borrow(Box::new(place.clone()), false),
+                ty: Some(Ty::Ref(Box::new(place.ty().clone()), false)),
+                line: place.line,
+            }));
+        }
+        place
     }
     fn expr(&mut self, e: &Expr, temps: &mut Vec<usize>) -> Expr {
         if self.sync || !suspends(e) {
@@ -173,23 +203,27 @@ impl Builder<'_> {
         let mut out = e.clone();
         out.op = match &e.op {
             Op::Await(a) => {
-                let a = self.expr(a, temps);
-                let input = self.save(a, temps);
+                let input = self.save_expr(a, temps);
                 let output = self.slot(e.ty().clone());
                 temps.push(output);
                 self.emit(Node::Await { input, output, line: e.line });
                 return self.value(output, e.line);
             }
             Op::Binary(n, a, b) if n == "&&" || n == "||" => {
-                let a = self.expr(a, temps);
+                let mut left = Vec::new();
+                let a = self.expr(a, &mut left);
                 let result = self.slot(Ty::Bool);
                 temps.push(result);
                 let branch = self.emit(Node::Branch(a, 0, 0));
                 let yes = self.graph.nodes.len();
-                let b = self.expr(b, temps);
+                self.drop_temps(left.clone());
+                let mut right = Vec::new();
+                let b = self.expr(b, &mut right);
                 self.emit(Node::Eval(result, b));
+                self.drop_temps(right);
                 let jump = self.emit(Node::Jump(0));
                 let no = self.graph.nodes.len();
+                self.drop_temps(left);
                 self.emit(Node::Eval(
                     result,
                     Expr {
@@ -212,8 +246,7 @@ impl Builder<'_> {
                 return self.value(result, e.line);
             }
             Op::Binary(n, a, b) => {
-                let a = self.expr(a, temps);
-                let id = self.save(a, temps);
+                let id = self.save_expr(a, temps);
                 let b = self.expr(b, temps);
                 Op::Binary(n.clone(), Box::new(self.value(id, e.line)), Box::new(b))
             }
@@ -223,8 +256,7 @@ impl Builder<'_> {
                     if matches!(a.op, Op::Text(_) | Op::Number(_)) {
                         values.push(a.clone());
                     } else {
-                        let a = self.expr(a, temps);
-                        let id = self.save(a, temps);
+                        let id = self.save_expr(a, temps);
                         values.push(self.value(id, e.line));
                     }
                 }
@@ -238,19 +270,16 @@ impl Builder<'_> {
                         values.push(a.clone());
                         continue;
                     }
-                    let a = self.expr(a, temps);
-                    let id = self.save(a, temps);
+                    let id = self.save_expr(a, temps);
                     values.push(self.value(id, e.line));
                 }
                 Op::Call(n.clone(), types.clone(), values)
             }
             Op::Invoke(f, args) => {
-                let f = self.expr(f, temps);
-                let fid = self.save(f, temps);
+                let fid = self.save_expr(f, temps);
                 let mut values = Vec::new();
                 for a in args {
-                    let a = self.expr(a, temps);
-                    let id = self.save(a, temps);
+                    let id = self.save_expr(a, temps);
                     values.push(self.value(id, e.line));
                 }
                 Op::Invoke(Box::new(self.value(fid, e.line)), values)
@@ -259,15 +288,10 @@ impl Builder<'_> {
             Op::Move(a) => Op::Move(Box::new(self.place(a, temps))),
             Op::Unary(n, a) => Op::Unary(n.clone(), Box::new(self.expr(a, temps))),
             Op::Field(a, n) => {
-                let a = self.expr(a, temps);
-                let id = self.save(a, temps);
+                let id = self.save_expr(a, temps);
                 Op::Field(Box::new(named(&self.graph.slots[id], e.line)), n.clone())
             }
-            Op::Index(a, b) | Op::IndexProven(a, b) => {
-                let a = self.place(a, temps);
-                let b = self.expr(b, temps);
-                Op::Index(Box::new(a), Box::new(b))
-            }
+            Op::Index(..) | Op::IndexProven(..) => return self.place(e, temps),
             _ => unreachable!("checked suspension expression"),
         };
         out
@@ -336,8 +360,7 @@ impl Builder<'_> {
             }
             Stmt::Set(a, b) => {
                 let mut temps = Vec::new();
-                let b = self.expr(b, &mut temps);
-                let id = self.save(b, &mut temps);
+                let id = self.save_expr(b, &mut temps);
                 let a = self.place(a, &mut temps);
                 self.emit(Node::Set(a, self.value(id, b_line(s))));
                 self.drop_temps(temps);
@@ -419,8 +442,8 @@ impl Builder<'_> {
                 let a = self.expr(a, &mut temps);
                 let index = self.slot(a.ty().clone());
                 self.emit(Node::Eval(index, a));
-                let b = self.expr(b, &mut temps);
-                let end = self.save(b, &mut temps);
+                self.drop_temps(std::mem::take(&mut temps));
+                let end = self.save_expr(b, &mut temps);
                 let old = self.bindings.insert(name.clone(), index);
                 let start = self.graph.nodes.len();
                 let cond = Expr {

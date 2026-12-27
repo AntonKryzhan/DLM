@@ -25,25 +25,40 @@ impl Node {
     }
 }
 
-// A slot may be read only if initialized on every path to the instruction.
-// Drops may also cover temporaries belonging to an untaken short-circuit arm.
+// Reads require initialization on every incoming path. A non-transferable
+// owner on even one path, including a saved argument, prevents suspension.
 #[derive(Clone)]
-struct Live(Vec<u64>);
+struct Live {
+    initialized: Vec<u64>,
+    possible: Vec<u64>,
+}
 impl Live {
     fn set(&mut self, i: usize) {
-        self.0[i / 64] |= 1 << (i % 64);
+        let bit = 1 << (i % 64);
+        self.initialized[i / 64] |= bit;
+        if let Some(word) = self.possible.get_mut(i / 64) {
+            *word |= bit;
+        }
     }
     fn clear(&mut self, i: usize) {
-        self.0[i / 64] &= !(1 << (i % 64));
+        let bit = 1 << (i % 64);
+        self.initialized[i / 64] &= !bit;
+        if let Some(word) = self.possible.get_mut(i / 64) {
+            *word &= !bit;
+        }
     }
     fn has(&self, i: usize) -> bool {
-        self.0[i / 64] & (1 << (i % 64)) != 0
+        self.initialized[i / 64] & (1 << (i % 64)) != 0
     }
-    fn intersect(&mut self, other: &Self) -> bool {
+    fn merge(&mut self, other: &Self) -> bool {
         let mut changed = false;
-        for (word, mask) in self.0.iter_mut().zip(&other.0) {
+        for (word, mask) in self.initialized.iter_mut().zip(&other.initialized) {
             changed |= *word & !mask != 0;
             *word &= mask;
+        }
+        for (word, mask) in self.possible.iter_mut().zip(&other.possible) {
+            changed |= *mask & !*word != 0;
+            *word |= mask;
         }
         changed
     }
@@ -54,6 +69,7 @@ struct Verifier<'a> {
     unit: &'a Unit,
     symbols: &'a Symbols,
     function: &'a Function,
+    blocked: Vec<u64>,
 }
 type Check<T> = Result<T, &'static str>;
 
@@ -164,6 +180,78 @@ impl Verifier<'_> {
         Ok(())
     }
 
+    // Validate the signature after lowering, when arguments may already be
+    // frame slots. Declaration targets with the same spelling bypass this path.
+    fn intrinsic(&self, name: &str, types: &[Ty], args: &[Expr], result: &Ty) -> Check<()> {
+        let u32_ty = Ty::Scalar(Scalar::U32);
+        let size = Ty::Scalar(Scalar::USize);
+        let element = |t: &Ty| types.first().is_none_or(|arg| arg == t);
+        let task = |e: &Expr| matches!(e.ty(), Ty::Ref(t, _) if matches!(**t, Ty::Task(_)));
+        let valid = match name {
+            "yield_now" | "sleep" => {
+                let timer = if name == "sleep" {
+                    matches!(args, [ms] if ms.ty() == &u32_ty)
+                } else {
+                    args.is_empty()
+                };
+                timer && matches!(result, Ty::Future(t) if **t == Ty::Unit)
+            }
+            "select" => matches!(args, [a, b] if matches!(result, Ty::Future(_))
+                && a.ty() == result && b.ty() == result),
+            "spawn_child" => self.function.async_ && matches!((args, result),
+                ([f], Ty::Task(t)) if matches!(f.ty(), Ty::Future(u) if t == u)),
+            "block_on" => !self.function.async_ && matches!(args,
+                [f] if matches!(f.ty(), Ty::Future(t) if t.as_ref() == result)),
+            "join" => matches!(args, [a] if matches!(a.ty(), Ty::Task(t) if t.as_ref() == result)),
+            "executor" => *result == Ty::Executor && matches!(args,
+                [workers, capacity] if workers.ty() == &size && capacity.ty() == &size),
+            "task_cancelled" => args.is_empty() && *result == Ty::Bool,
+            "task_cancel" => matches!(args, [a] if task(a)) && *result == Ty::Bool,
+            "task_sleep" => matches!(args, [ms] if ms.ty() == &u32_ty) && *result == Ty::Bool,
+            "task_status" => matches!(args, [a] if task(a)) && *result == u32_ty,
+            "task_wait" => matches!(args, [a, ms] if task(a) && ms.ty() == &u32_ty) && *result == u32_ty,
+            "send_async" => matches!((args, result), ([tx, value], Ty::Future(t))
+                if **t == Ty::Bool && matches!(tx.ty(), Ty::Sender(item) if value.ty() == item.as_ref())),
+            "receive_async" | "receive_async_or" => match (args, result) {
+                ([rx, rest @ ..], Ty::Future(t)) if matches!(rx.ty(), Ty::Receiver(item) if item == t) =>
+                    if name == "receive_async" { rest.is_empty() }
+                    else { matches!(rest, [fallback] if fallback.ty() == t.as_ref()) },
+                _ => false,
+            },
+            "channel" => matches!((args, result), ([capacity], Ty::Sender(t))
+                if capacity.ty() == &size && element(t) && check::sendable(t, &self.unit.records)),
+            "buffer" | "buffer_aligned" => matches!(result, Ty::Buffer(t) if element(t))
+                && args.len() == if name == "buffer" { 1 } else { 2 }
+                && args.iter().all(|a| a.ty() == &size),
+            "array" => matches!(result, Ty::Array(t, count) if element(result) && args.len() == *count
+                && args.iter().all(|a| check::compatible(a.ty(), t))),
+            "len" => {
+                let [a] = args else { return Err("len argument count mismatch") };
+                let base = match a.ty() { Ty::Ref(t, _) => t.as_ref(), ty => ty };
+                *result == size && matches!(base, Ty::Array(..) | Ty::Buffer(_) | Ty::Slice(..)
+                    | Ty::ForeignBuffer(_) | Ty::Str)
+            }
+            "push" | "resize" => {
+                let [buf, value] = args else { return Err("buffer argument count mismatch") };
+                let Ty::Ref(t, true) = buf.ty() else { return Err("buffer requires mutable reference") };
+                let Ty::Buffer(item) = t.as_ref() else { return Err("invalid buffer type") };
+                *result == Ty::Unit && if name == "push" {
+                    check::compatible(value.ty(), item)
+                } else {
+                    value.ty() == &size
+                }
+            }
+            "cast" | "cast_exact" => matches!(args, [a] if a.ty().scalar().is_some()
+                && result.scalar().is_some() && types == std::slice::from_ref(result)),
+            _ => match Scalar::parse(name) {
+                Some(s) => types.is_empty() && result.scalar() == Some(s)
+                    && matches!(args, [a] if a.ty().scalar().is_some()),
+                None => return Ok(()),
+            },
+        };
+        if valid { Ok(()) } else { Err("intrinsic signature mismatch") }
+    }
+
     fn expr<'a>(&self, e: &'a Expr, live: &mut Live) -> Check<&'a Ty> {
         let ty = e.ty.as_ref().ok_or("missing expression type")?;
         match &e.op {
@@ -195,12 +283,22 @@ impl Verifier<'_> {
                 }
             }
             Op::Unary(op, a) => {
+                // The magnitude of a signed minimum is only valid directly
+                // under negation, with the same signed type on both nodes.
+                if op == "-" && a.ty.as_ref() == Some(ty) {
+                    if let (Ty::Scalar(s), Op::Number(n)) = (ty, &a.op) {
+                        if s.signed() && integer_literal(n) == Some(1u128 << (s.bits() - 1)) {
+                            return Ok(ty);
+                        }
+                    }
+                }
                 let src = self.expr(a, live)?;
                 let valid = match op.as_str() {
                     "*" => matches!(src, Ty::Ref(t, _) | Ty::Boxed(t) | Ty::Ptr(t)
                         | Ty::NonNull(t) | Ty::BorrowedPtr(t) if t.as_ref() == ty),
                     "!" => src == &Ty::Bool && src == ty,
-                    "-" | "~" => src.scalar().is_some() && src == ty,
+                    "-" => src == ty && src.scalar().is_some_and(|s| s.signed() || s.float()),
+                    "~" => src == ty && src.scalar().is_some_and(|s| !s.float()),
                     _ => false,
                 };
                 if !valid {
@@ -237,12 +335,27 @@ impl Verifier<'_> {
             }
             Op::Binary(op, a, b) => {
                 let left = self.expr(a, live)?;
+                // Without an inner await, short-circuit operators remain
+                // expressions. A move on the right may never be executed.
+                let skips = match op.as_str() {
+                    "&&" => !matches!(a.op, Op::Bool(true)),
+                    "||" => !matches!(a.op, Op::Bool(false)),
+                    _ => false,
+                };
+                let skipped = (skips && !live.possible.is_empty()).then(|| live.clone());
                 let right = self.expr(b, live)?;
+                if let Some(before) = skipped {
+                    live.merge(&before);
+                }
                 let valid = match op.as_str() {
                     "&&" | "||" => left == &Ty::Bool && ty == left,
-                    "==" | "!=" | "<" | ">" | "<=" | ">=" => ty == &Ty::Bool,
-                    "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" =>
-                        left.scalar().is_some() && ty == left,
+                    "==" | "!=" => ty == &Ty::Bool && matches!(left,
+                        Ty::Scalar(_) | Ty::Bool | Ty::Handle | Ty::RawFnPtr | Ty::Ptr(_) | Ty::NonNull(_)),
+                    "<" | ">" | "<=" | ">=" => ty == &Ty::Bool
+                        && matches!(left, Ty::Scalar(_) | Ty::Bool),
+                    "+" | "-" | "*" | "/" => left.scalar().is_some() && ty == left,
+                    "%" | "&" | "|" | "^" | "<<" | ">>" =>
+                        ty == left && left.scalar().is_some_and(|s| !s.float()),
                     _ => false,
                 };
                 if !valid || left != right {
@@ -262,7 +375,7 @@ impl Verifier<'_> {
                     }
                 }
             }
-            Op::Call(name, _, args) => {
+            Op::Call(name, types, args) => {
                 let target = self.symbols.resolve(name, args);
                 let callback = target.callback();
                 for (i, a) in args.iter().enumerate() {
@@ -290,6 +403,10 @@ impl Verifier<'_> {
                         }
                         Some(&record.fields)
                     }
+                    Target::Intrinsic => {
+                        self.intrinsic(name, types, args, ty)?;
+                        None
+                    }
                     _ => {
                         self.callback(target, name, args, ty)?;
                         None
@@ -306,15 +423,21 @@ impl Verifier<'_> {
                     }
                 }
             }
-            Op::Simd(_, _, args) => {
+            Op::Simd(op, _, args) => {
+                if op.arity() != args.len() {
+                    return Err("SIMD argument count mismatch");
+                }
                 for a in args {
                     self.expr(a, live)?;
                 }
             }
             Op::Bool(_) if *ty != Ty::Bool => return Err("invalid boolean type"),
-            Op::Number(_) if ty.scalar().is_none() => return Err("invalid numeric type"),
+            Op::Number(n) => {
+                let scalar = ty.scalar().ok_or("invalid numeric type")?;
+                check::check_literal(n, scalar, e.line).map_err(|_| "invalid numeric literal")?;
+            }
             Op::Text(_) if *ty != Ty::Str => return Err("invalid text type"),
-            Op::Number(_) | Op::Text(_) | Op::Bool(_) => {}
+            Op::Text(_) | Op::Bool(_) => {}
         }
         Ok(ty)
     }
@@ -373,6 +496,9 @@ impl Verifier<'_> {
                 }
                 if **result != *self.slot(*output)? {
                     return Err("await result type mismatch");
+                }
+                if live.possible.iter().zip(&self.blocked).any(|(word, mask)| word & mask != 0) {
+                    return Err("non-transferable local or temporary cannot remain live across await");
                 }
                 live.clear(*input);
                 live.set(*output);
@@ -447,13 +573,26 @@ impl Graph {
         if self.nodes.is_empty() || self.parameters.len() != f.params.len() {
             return Err(fail(0, "missing entry or parameter count mismatch"));
         }
+        let mut blocked = Vec::new();
+        if f.async_ && self.nodes.iter().any(|node| matches!(node, Node::Await { .. })) {
+            for (id, slot) in self.slots.iter().enumerate() {
+                if !check::frame_storable(&slot.ty, &unit.records) {
+                    blocked.resize(id / 64 + 1, 0u64);
+                    blocked[id / 64] |= 1 << (id % 64);
+                }
+            }
+        }
+        let mut entry = Live {
+            initialized: vec![0; self.slots.len().div_ceil(64)],
+            possible: vec![0; blocked.len()],
+        };
         let verifier = Verifier {
             graph: self,
             symbols,
             function: f,
             unit,
+            blocked,
         };
-        let mut entry = Live(vec![0; self.slots.len().div_ceil(64)]);
         for (&id, (_, ty)) in self.parameters.iter().zip(&f.params) {
             if verifier.slot(id) != Ok(ty) || entry.has(id) {
                 return Err(fail(0, "parameter slot mismatch"));
@@ -479,7 +618,7 @@ impl Graph {
                 let node = &self.nodes[pc];
                 if predecessors[pc] > 1 {
                     if let Some(previous) = joins.get_mut(&pc) {
-                        if !previous.intersect(&live) {
+                        if !previous.merge(&live) {
                             break;
                         }
                         live.clone_from(previous);
@@ -544,8 +683,8 @@ impl Graph {
                     if let Some([Node::Eval(i, _), Node::Eval(end, _), Node::Branch(c, ..), ..])
                         = self.nodes.get(*pc..)
                     {
-                        let index = &self.slots[*i];
-                        let limit = &self.slots[*end];
+                        let index = self.slots.get(*i).ok_or(*pc)?;
+                        let limit = self.slots.get(*end).ok_or(*pc)?;
                         if index.ty == Ty::Scalar(Scalar::USize) && index.ty == limit.ty
                             && matches!(&c.op, Op::Binary(op, a, b) if op == "<"
                                 && matches!(&a.op, Op::Name(n) if n == &index.name)
@@ -576,6 +715,7 @@ impl Graph {
         symbols: &Symbols,
     ) -> Result<(), Diagnostic> {
         let reachable = self.verify(f, unit, symbols)?;
+        self.check_regions(f)?;
         let mut remap = vec![0; self.nodes.len()];
         let mut len = 0;
         for (pc, &used) in reachable.iter().enumerate() {
@@ -601,6 +741,10 @@ impl Graph {
         }
         self.nodes = compact;
         self.verify(f, unit, symbols)?;
+        self.check_regions(f)
+    }
+
+    fn check_regions(&self, f: &Function) -> Result<(), Diagnostic> {
         self.verify_regions(&self.regions, 0).map_err(|pc| {
             let line = self.nodes.get(pc).map_or(f.line, |n| n.line(f));
             error(line, format!("sync CFG {} pc {pc}: invalid structured region", f.name))
@@ -784,6 +928,44 @@ native {
     }
 
     #[test]
+    fn suspension_checks_possible_owners_from_late_loop_edges() {
+        let (unit, mut g) = fixture();
+        let symbols = Symbols::new(&unit);
+        let flag = named(&g.slots[0], 11);
+        let one = Expr {
+            op: Op::Number("1".into()),
+            ty: Some(Ty::Scalar(Scalar::USize)),
+            line: 11,
+        };
+        let start = g.nodes[..2].to_vec();
+        assert!(matches!(start[1], Node::Await { .. }));
+        g.slots.extend((g.slots.len()..=65).map(|id| Slot {
+            name: format!("slot_{id}"),
+            ty: Ty::Bool,
+        }));
+        for (ty, op) in [
+            (Ty::Ref(Box::new(Ty::Bool), false), Op::Borrow(Box::new(flag.clone()), false)),
+            (Ty::ThreadBound(Box::new(Ty::Bool)), Op::Call("thread_bind".into(), vec![Ty::Bool], vec![flag.clone()])),
+            (Ty::Executor, Op::Call("executor".into(), vec![], vec![one.clone(), one.clone()])),
+        ] {
+            g.slots[65].ty = ty.clone();
+            g.nodes = vec![
+                start[0].clone(),
+                start[1].clone(),
+                Node::Branch(flag.clone(), 3, 5),
+                Node::Eval(65, Expr { op, ty: Some(ty), line: 11 }),
+                Node::Jump(0),
+                Node::Return(flag.clone()),
+            ];
+            reject(&unit, &g, "cannot remain live across await");
+            g.nodes[4] = Node::Drop(vec![65]);
+            g.nodes[2] = Node::Branch(flag.clone(), 3, 6);
+            g.nodes.insert(5, Node::Jump(0));
+            g.verify(&unit.functions[0], &unit, &symbols).unwrap();
+        }
+    }
+
+    #[test]
     fn definite_initialization_intersects_merges_and_loop_back_edges() {
         let (unit, mut g) = fixture();
         let flag = named(&g.slots[0], 22);
@@ -839,6 +1021,62 @@ native {
     }
 
     #[test]
+    fn corrupted_scalar_operations_and_literals_fail_before_execution() {
+        let (unit, mut graph) = fixture();
+        let scalar = |s, n: &str| Expr {
+            op: Op::Number(n.into()), ty: Some(Ty::Scalar(s)), line: 12,
+        };
+        let one = scalar(Scalar::F32, "1.0");
+        let byte = scalar(Scalar::U8, "1");
+        let text = Expr { op: Op::Text("x".into()), ty: Some(Ty::Str), line: 12 };
+        let flag = named(&graph.slots[0], 12);
+        for (expr, reason) in [
+            (scalar(Scalar::U8, "0x1_00"), "numeric literal"),
+            (scalar(Scalar::I64, "9223372036854775808"), "numeric literal"),
+            (scalar(Scalar::F32, "1e90"), "numeric literal"),
+            (scalar(Scalar::U64, "12z"), "numeric literal"),
+            (Expr { op: Op::Unary("~".into(), Box::new(one.clone())), ..one.clone() }, "unary operand"),
+            (Expr { op: Op::Unary("-".into(), Box::new(byte.clone())), ..byte }, "unary operand"),
+            (Expr { op: Op::Binary("%".into(), Box::new(one.clone()), Box::new(one.clone())), ..one }, "binary operand"),
+            (Expr { op: Op::Binary("==".into(), Box::new(text.clone()), Box::new(text)), ..flag.clone() }, "binary operand"),
+        ] {
+            graph.nodes = vec![Node::Discard(expr), Node::Return(flag.clone())];
+            reject(&unit, &graph, reason);
+        }
+    }
+
+    #[test]
+    fn corrupted_timer_task_channel_and_vector_calls_are_rejected() {
+        let (unit, mut graph) = fixture();
+        let flag = named(&graph.slots[0], 12);
+        let call = |name: &str, args: Vec<Expr>, result| Expr {
+            op: Op::Call(name.into(), vec![], args), ty: Some(result), line: 12,
+        };
+        let timer = Ty::Future(Box::new(Ty::Unit));
+        let wait = call("yield_now", vec![], timer.clone());
+        for expr in [
+            call("sleep", vec![], timer.clone()),
+            call("sleep", vec![flag.clone()], timer.clone()),
+            call("yield_now", vec![], Ty::Future(Box::new(Ty::Bool))),
+            call("task_cancel", vec![wait.clone()], Ty::Bool),
+            call("spawn_child", vec![wait.clone()], Ty::Task(Box::new(Ty::Bool))),
+            call("block_on", vec![wait.clone()], Ty::Unit),
+            call("receive_async_or", vec![flag.clone()], timer.clone()),
+            call("select", vec![wait, flag.clone()], timer),
+            call("cast_exact", vec![flag.clone()], Ty::Scalar(Scalar::U32)),
+            call("buffer_aligned", vec![], Ty::Buffer(Box::new(Ty::Bool))),
+        ] {
+            graph.nodes = vec![Node::Discard(expr), Node::Return(flag.clone())];
+            reject(&unit, &graph, "intrinsic signature");
+        }
+        graph.nodes[0] = Node::Discard(Expr {
+            op: Op::Simd(SimdOp::Add, vec![], vec![]),
+            ty: Some(Ty::Simd(Scalar::F32, 4)), line: 12,
+        });
+        reject(&unit, &graph, "SIMD argument count");
+    }
+
+    #[test]
     fn sync_regions_reject_stale_loop_indices_and_escaped_transfers() {
         let module = crate::parse_module(
             "module test.loops\nnative { fn main() -> Unit { if false {print(1);} for i in 0..2 { continue; } } }",
@@ -850,6 +1088,14 @@ native {
         assert_eq!(g.verify_regions(&[Region::For(*pc + 1, body.clone())], 0), Err(*pc + 1));
         assert!(g.verify_regions(body, 0).is_err());
         assert_eq!(g.verify_regions(&[Region::Step(usize::MAX)], 0), Err(usize::MAX));
+        let mut bad = g.clone();
+        bad.regions.push(Region::Step(usize::MAX));
+        let err = bad.optimize(&unit.functions[0], &unit, &Symbols::new(&unit)).unwrap_err();
+        assert!(err.message.contains("invalid structured region"));
+        let mut bad = g.clone();
+        let Node::Eval(index, _) = &mut bad.nodes[*pc] else { panic!() };
+        *index = usize::MAX;
+        assert_eq!(bad.verify_regions(&bad.regions, 0), Err(*pc));
     }
 
     #[test]

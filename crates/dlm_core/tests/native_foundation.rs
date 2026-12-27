@@ -355,6 +355,83 @@ fn aliasing_existing_mutable_references_is_rejected() {
 }
 
 #[test]
+fn decimal_indices_literals_and_slice_proofs_agree_with_native_c() {
+    let m = mir(r#"
+fn main()->Unit{
+    let a:U64=010;let b:I32=00_012;let c:U8=009;
+    let d:I8=-0_128;let e:U64=0xFF_FF;let f:U64=0_000;
+    let lo:I64=-0_9223372036854775808;
+    let hi:U64=018446744073709551615;
+    assert(a==U64(10));assert(b==I32(12));assert(c==U8(9));
+    assert(d==-128);assert(e==U64(65535));assert(f==U64(0));
+    assert(lo==-9223372036854775808);assert(hi==18446744073709551615);
+    let mut x:Array<U64,16>=zero<Array<U64,16>>();
+    {
+        let mut p:MutSlice<U64>=mut_slice(&mut x,0x0,0xA);
+        let mut q:MutSlice<U64>=mut_slice(&mut x,1_0,0_6);
+        p[009]=a;q[000]=e;
+    }
+    let empty:Buffer<FnPtr<U64,U64>>=buffer<FnPtr<U64,U64>>(0x0);
+    assert(len(&empty)==USize(0));
+    print(x[09]);print(x[010]);
+}
+"#);
+    let mut vm = native::vm::Vm::new(&m);
+    vm.run().unwrap();
+    assert_eq!(vm.output, ["10", "65535"]);
+    assert_eq!(run_c(&m), "10\n65535\n");
+    reject("fn main()->Unit{let mut b:Buffer<U8>=buffer<U8>(16);let p:MutSlice<U8>=mut_slice(&mut b,0x0,0xB);let q:MutSlice<U8>=mut_slice(&mut b,1_0,2);}", "borrow");
+}
+
+#[test]
+fn length_observes_utf8_bytes_and_evaluates_nested_places_once() {
+    let m = mir(r#"
+fn index()->USize{print("index");return 1;}
+fn word()->Utf8{print("word");return "Я🚀";}
+fn main()->Unit{
+    let msg:Utf8="Я🚀";
+    let empty:Utf8="";
+    let rows:Array<Array<U64,4>,2>=zero<Array<Array<U64,4>,2>>();
+    let buffer1:Buffer<U8>=buffer<U8>(5);
+    let view:Slice<U8>=slice(&buffer1,1,2);
+    assert(len(empty)==USize(0));assert(len(msg)==USize(6));
+    assert(len(&msg)==USize(6));assert(len(word())==USize(6));
+    assert(len(view)==USize(2));assert(len(&view)==USize(2));
+    print(len(rows[index()]));print(len(&rows));print(len(buffer1));
+}
+"#);
+    let mut vm = native::vm::Vm::new(&m);
+    vm.run().unwrap();
+    assert_eq!(vm.output, ["word", "index", "4", "2", "5"]);
+    assert_eq!(run_c(&m), "word\nindex\n4\n2\n5\n");
+}
+
+#[test]
+fn dereferenced_aggregate_values_are_snapshots_and_places_remain_mutable() {
+    let m = mir(r#"
+record P repr(C){x:U64;}
+record Row repr(C){items:Array<P,2>;tag:U32;}
+fn copy(r:&Row)->Row{return *r;}
+fn change(r:&mut Row)->Unit{(*r).items[1].x=77;}
+fn main()->Unit{
+    let mut a:Row=Row(array(P(3),P(4)),5);
+    let mut b:Row=copy(&a);
+    b.items[0].x=9;b.tag=10;
+    let mut c:Array<P,2>=*(&a.items);
+    c[0].x=12;
+    change(&mut a);
+    assert(a.items[0].x==U64(3));assert(a.tag==U32(5));
+    assert(b.items[1].x==U64(4));assert(c[1].x==U64(4));
+    print(a.items[1].x);print(b.items[0].x);print(c[0].x);
+}
+"#);
+    let mut vm = native::vm::Vm::new(&m);
+    vm.run().unwrap();
+    assert_eq!(vm.output, ["77", "9", "12"]);
+    assert_eq!(run_c(&m), "77\n9\n12\n");
+}
+
+#[test]
 fn values_copy_and_mutable_slices_remain_disjoint() {
     let m = mir(r#"
 record P repr(C){x:F64;}
@@ -774,6 +851,73 @@ fn main()->Unit{
         "record R repr(C){p:NonNull<U8>;}fn main()->Unit{let r:R=zero<R>();}",
         "no valid zero",
     );
+}
+
+#[test]
+fn buffer_alignment_uses_element_layout_and_preserves_values_on_growth() {
+    let m = mir(r#"
+record Wide repr(C,align=64){value:U64;}
+fn main()->Unit{
+ let mut flags:Buffer<Bool>=buffer_aligned<Bool>(0,1);
+ push(&mut flags,true);resize(&mut flags,3);
+ assert(flags[0] && !flags[1] && !flags[2]);
+ let rows:Buffer<Array<U16,3>>=buffer_aligned<Array<U16,3>>(1,2);
+ assert(rows[0][2]==U16(0));
+ let mut wide:Buffer<Wide>=buffer_aligned<Wide>(1,align_of<Wide>());
+ wide[0].value=U64(42);resize(&mut wide,5);
+ assert(wide[0].value==U64(42) && wide[4].value==U64(0));
+ wide[4].value=U64(9);resize(&mut wide,1);resize(&mut wide,5);
+ assert(wide[4].value==U64(0));
+ print("aligned OK");
+}
+"#);
+    let mut vm = native::vm::Vm::new(&m);
+    vm.run().unwrap();
+    assert_eq!(vm.output, ["aligned OK"]);
+    assert_eq!(run_c(&m), "aligned OK\n");
+}
+
+#[test]
+fn buffer_resize_releases_removed_owners_and_keeps_initialized_prefix() {
+    let m = mir(r#"
+record Entry repr(C){tx:Sender<U64>;}
+fn main()->Unit{
+ let mut entries:Buffer<Entry>=buffer<Entry>(0);
+ let a:Sender<U64>=channel<U64>(1);let first:Receiver<U64>=channel_receiver(&a);
+ let b:Sender<U64>=channel<U64>(1);let last:Receiver<U64>=channel_receiver(&b);
+ push(&mut entries,Entry(move a));push(&mut entries,Entry(move b));
+ resize(&mut entries,2);
+ assert(receiver_connected(&first) && receiver_connected(&last));
+ resize(&mut entries,1);
+ assert(receiver_connected(&first) && !receiver_connected(&last));
+ resize(&mut entries,0);
+ assert(!receiver_connected(&first));
+ print("owners OK");
+}
+"#);
+    let mut vm = native::vm::Vm::new(&m);
+    vm.run().unwrap();
+    assert_eq!(vm.output, ["owners OK"]);
+    assert_eq!(run_c(&m), "owners OK\n");
+}
+
+#[test]
+fn buffer_invalid_alignment_and_uninitialized_growth_fail_in_both_backends() {
+    for (operation, message) in [
+        ("let b:Buffer<Wide>=buffer_aligned<Wide>(0,8);", "invalid buffer alignment"),
+        ("let mut b:Buffer<Entry>=buffer<Entry>(0);resize(&mut b,1);", "element type requires explicit initialization"),
+    ] {
+        let source = format!(r#"module test.buffers
+native {{
+ record Wide repr(C,align=64){{value:U64;}}
+ record Entry repr(C){{tx:Sender<U64>;}}
+ fn main()->Unit{{
+  {operation}
+ }}
+}}"#);
+        let program = Program::single(parse_module(&source).unwrap());
+        check_native_failure(&program, message, 6, &[]);
+    }
 }
 
 #[test]
@@ -1262,6 +1406,29 @@ fn check_native_failure(program: &Program, expected: &str, line: usize, output: 
     assert_eq!(String::from_utf8_lossy(&result.stdout).lines().collect::<Vec<_>>(), output);
     assert!(stderr.contains(expected), "{stderr}");
     std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn nested_async_indices_validate_prefixes_before_later_side_effects() {
+    let source = r#"module test.index
+native {
+    fn left(i:USize)->USize { print("left"); return i; }
+    async fn right()->USize { await yield_now(); print("right"); return 0; }
+    async fn main()->Unit {
+        let mut rows:Array<Array<U64,2>,2>=zero<Array<Array<U64,2>,2>>();
+        rows[left(1)][await right()]=7;
+        print(rows[left(1)][await right()]);
+    }
+}"#;
+    let p = Program::single(parse_module(source).unwrap());
+    let m = native::check_program(&p).unwrap();
+    let mut vm = native::vm::Vm::new(&m);
+    vm.run().unwrap();
+    assert_eq!(vm.output, ["left", "right", "left", "right", "7"]);
+    assert_eq!(run_c(&m), "left\nright\nleft\nright\n7\n");
+    let bad = source.replacen("left(1)", "left(2)", 1);
+    let p = Program::single(parse_module(&bad).unwrap());
+    check_native_failure(&p, "index out of bounds", 7, &["left"]);
 }
 
 #[test]

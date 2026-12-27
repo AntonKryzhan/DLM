@@ -121,6 +121,19 @@ impl Value {
             Err("expected Bool".into())
         }
     }
+    fn storage_len(&self) -> Result<Value, String> {
+        let length = |v: &Value| match v {
+            Value::Seq(data) => Ok(data.borrow().len()),
+            Value::Slice(_, _, count) => Ok(*count),
+            Value::Text(text) => Ok(text.len()),
+            _ => Err("not dense storage".to_owned()),
+        };
+        let n = match self {
+            Value::Ref(c) => length(&c.borrow())?,
+            v => length(v)?,
+        };
+        Ok(Value::U(n as u64))
+    }
     fn number(&self) -> Result<f64, String> {
         match self {
             Self::U(n) => Ok(*n as f64),
@@ -368,18 +381,21 @@ impl<'a> Vm<'a> {
                 .cloned()
                 .ok_or_else(|| format!("unknown native local {n}")),
             Op::Field(a, n) => {
-                let mut v = if place_exists(a) {
-                    self.place(a, env)?.borrow().clone()
-                } else {
-                    self.expr(a, env)?
-                };
-                if let Value::Ref(c) = v {
-                    v = c.borrow().clone();
+                fn field(v: &Value, name: &str) -> Result<Cell, String> {
+                    let Value::Record(r) = v else {
+                        return Err("field of non-record".into());
+                    };
+                    r.get(name).cloned().ok_or_else(|| "unknown field".into())
                 }
-                let Value::Record(r) = v else {
-                    return Err("field of non-record".into());
+                let project = |v: &Value| match v {
+                    Value::Ref(c) => field(&c.borrow(), n),
+                    _ => field(v, n),
                 };
-                r.get(n).cloned().ok_or_else(|| "unknown field".into())
+                if place_exists(a) {
+                    project(&self.place(a, env)?.borrow())
+                } else {
+                    project(&self.expr(a, env)?)
+                }
             }
             Op::Index(a, i) | Op::IndexProven(a, i) => {
                 let v = if place_exists(a) {
@@ -460,8 +476,14 @@ impl<'a> Vm<'a> {
                     return self.expr(a, env);
                 }
                 let c = self.place(a, env)?;
-                let value = std::mem::replace(&mut *c.borrow_mut(), self.zero(a.ty()));
-                Ok(value)
+                // A moved local cannot be read before reassignment. Only a
+                // projection must leave a replacement in its enclosing object.
+                let replacement = if matches!(a.op, Op::Name(_)) {
+                    Value::Null
+                } else {
+                    self.zero(a.ty())
+                };
+                Ok(c.replace(replacement))
             }
             Op::Field(..) | Op::Index(..) | Op::IndexProven(..) => {
                 let p = self.place(e, env)?;
@@ -470,7 +492,9 @@ impl<'a> Vm<'a> {
             }
             Op::Unary(op, a) => {
                 if op == "*" {
-                    return Ok(self.place(e, env)?.borrow().clone());
+                    let p = self.place(e, env)?;
+                    let value = self.copy_value(&p.borrow(), e.ty());
+                    return Ok(value);
                 }
                 let v = self.expr(a, env)?;
                 match op.as_str() {
@@ -521,6 +545,12 @@ impl<'a> Vm<'a> {
             }
             Op::Call(n, types, args) => {
                 let target = self.plan.symbols.resolve(n, args);
+                if target == Target::Intrinsic && n == "len" && place_exists(&args[0]) {
+                    // Inspect the place once without copying a fixed array or
+                    // materializing a cell for each byte of a UTF-8 string.
+                    self.step()?;
+                    return self.place(&args[0], env)?.borrow().storage_len();
+                }
                 if target == Target::Trusted {
                     let target = self.expr(&args[1], env)?;
                     let Value::Function(name) = target else {
@@ -613,15 +643,17 @@ impl<'a> Vm<'a> {
             return cast(&v[0], ret.scalar().unwrap());
         }
         if let Some(result)=super::concurrent::intrinsic(self,n,&v,ret) { return result; }
+        let layout = |t: &Ty| {
+            if let Ty::Record(name) = t {
+                let record = &self.mir.layouts[name];
+                return Ok((record.size, record.align));
+            }
+            check::layout_ty(t, &self.mir.unit.records, &mut BTreeMap::new(), &mut BTreeSet::new())
+        };
         match n {
             "db_native_pool" | "db_native_pool_clone" | "db_native_pool_handle" => Err("SQL provider requires native execution; use dlm build".into()),
             "size_of" | "align_of" => {
-                let (size, align) = check::layout_ty(
-                    &types[0],
-                    &self.mir.unit.records,
-                    &mut BTreeMap::new(),
-                    &mut BTreeSet::new(),
-                )?;
+                let (size, align) = layout(&types[0])?;
                 Ok(Value::U(if n == "size_of" { size } else { align } as u64))
             }
             "abi_fingerprint" => Ok(Value::Text(self.mir.layout_contract(&types[0])?.fingerprint.to_string())),
@@ -817,19 +849,20 @@ impl<'a> Vm<'a> {
                 v.into_iter().map(cell).collect(),
             )))),
             "push" => {
-                let Value::Ref(c) = &v[0] else { unreachable!() };
+                let mut values = v.into_iter();
+                let Value::Ref(c) = values.next().unwrap() else { unreachable!() };
                 let Value::Seq(data) = c.borrow().clone() else {
                     unreachable!()
                 };
-                data.borrow_mut().push(cell(v[1].clone()));
+                data.borrow_mut().push(cell(values.next().unwrap()));
                 Ok(Value::Unit)
             }
             "buffer" | "buffer_aligned" => {
+                let Ty::Buffer(t) = ret else { unreachable!() };
                 if n == "buffer_aligned" {
                     let a = v[1].unsigned()?;
-                    let Ty::Buffer(t) = ret else { unreachable!() };
-                    let alignment = t.scalar().map(|s| s.bits() as u64 / 8).unwrap_or(8);
-                    if a == 0 || !a.is_power_of_two() || a < alignment || a > 1048576 {
+                    let (_, alignment) = layout(t)?;
+                    if !a.is_power_of_two() || a < alignment as u64 || a > 1048576 {
                         return Err("invalid buffer alignment".into());
                     }
                 }
@@ -837,28 +870,40 @@ impl<'a> Vm<'a> {
                 if len > 16_777_216 {
                     return Err("interpreter allocation budget exceeded".into());
                 }
-                let Ty::Buffer(t) = ret else { unreachable!() };
                 Ok(Value::Seq(Rc::new(RefCell::new(
                     (0..len).map(|_| cell(self.zero(t))).collect(),
                 ))))
             }
             "box" => Ok(Value::Ref(cell(v[0].clone()))),
             "zero" | "union_zero" => Ok(self.zero(ret)),
-            "len" => Ok(Value::U(self.storage(v[0].clone())?.2 as u64)),
+            "len" => v[0].storage_len(),
             "resize" => {
                 let Value::Ref(c) = &v[0] else { unreachable!() };
                 let Value::Seq(seq) = c.borrow().clone() else {
                     unreachable!()
                 };
                 let len = v[1].unsigned()? as usize;
-                if len > 16_777_216 {
-                    return Err("interpreter allocation budget exceeded".into());
-                }
                 let Ty::Ref(t, _) = args[0].ty() else {
                     unreachable!()
                 };
                 let Ty::Buffer(t) = &**t else { unreachable!() };
-                seq.borrow_mut().resize_with(len, || cell(self.zero(t)));
+                let mut values = seq.borrow_mut();
+                if len > values.len() {
+                    if !check::zeroable(t, &self.mir.unit.records) {
+                        return Err("element type requires explicit initialization".into());
+                    }
+                    if len > 16_777_216 {
+                        return Err("interpreter allocation budget exceeded".into());
+                    }
+                    values.resize_with(len, || cell(self.zero(t)));
+                } else if len < values.len() {
+                    if check::owned(t, &self.mir.unit.records) {
+                        for item in &values[len..] {
+                            dispose_cell(item, t, self.mir);
+                        }
+                    }
+                    values.truncate(len);
+                }
                 Ok(Value::Unit)
             }
             "split_at_mut" => {

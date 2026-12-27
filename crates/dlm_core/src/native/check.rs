@@ -218,17 +218,29 @@ fn root(p: &str) -> &str {
     p.split(['.', '[']).next().unwrap_or(p)
 }
 pub(super) fn sendable(t: &Ty, records: &[Record]) -> bool {
-    fn visit(t: &Ty, records: &[Record], seen: &mut BTreeSet<String>) -> bool {
+    transferable(t, records, false)
+}
+pub(super) fn frame_storable(t: &Ty, records: &[Record]) -> bool {
+    match t {
+        Ty::Task(t) => sendable(t, records),
+        _ => transferable(t, records, true),
+    }
+}
+fn transferable(t: &Ty, records: &[Record], temporary: bool) -> bool {
+    fn visit(t: &Ty, records: &[Record], temporary: bool, seen: &mut BTreeSet<(String, bool)>) -> bool {
         match t {
             Ty::Scalar(_) | Ty::Bool | Ty::Unit | Ty::Simd(..) | Ty::Simd16(..) | Ty::Mask(_) | Ty::DbPool => true,
-            Ty::Future(t) | Ty::Mutex(t) | Ty::RwLock(t) => visit(t, records, seen),
-            Ty::Array(t, _) | Ty::Buffer(t) | Ty::Boxed(t) | Ty::Sender(t) | Ty::Receiver(t) => visit(t, records, seen),
-            Ty::Record(n) => !seen.insert(n.clone()) || records.iter().find(|r| r.name == *n)
-                .is_some_and(|r| !r.union && r.fields.iter().all(|(_, t)| visit(t, records, seen))),
+            // Wire preserves strings and named functions inside expressions only.
+            Ty::Str | Ty::FnPtr(..) => temporary,
+            Ty::Future(t) | Ty::Mutex(t) | Ty::RwLock(t) | Ty::Sender(t) | Ty::Receiver(t) =>
+                visit(t, records, false, seen),
+            Ty::Array(t, _) | Ty::Buffer(t) | Ty::Boxed(t) => visit(t, records, temporary, seen),
+            Ty::Record(n) => !seen.insert((n.clone(), temporary)) || records.iter().find(|r| r.name == *n)
+                .is_some_and(|r| !r.union && r.fields.iter().all(|(_, t)| visit(t, records, temporary, seen))),
             _ => false,
         }
     }
-    visit(t, records, &mut BTreeSet::new())
+    visit(t, records, temporary, &mut BTreeSet::new())
 }
 pub(super) fn sync_readable(t: &Ty, records: &[Record]) -> bool {
     fn visit(t: &Ty, records: &[Record], seen: &mut BTreeSet<String>) -> bool {
@@ -260,6 +272,31 @@ pub(super) fn parallel_callback(f: &Function, records: &[Record]) -> bool {
 pub(super) fn async_storable(t: &Ty, records:&[Record]) -> bool {
     match t {Ty::Future(t)|Ty::Task(t)=>sendable(t,records),_=>sendable(t,records)}
 }
+pub(super) fn check_literal(n: &str, s: Scalar, l: usize) -> Result<(), Diagnostic> {
+    if s.float() {
+        let f = float_literal(n, s)
+            .ok_or_else(|| error(l, "invalid floating literal"))?;
+        if !f.is_finite() {
+            return Err(error(
+                l,
+                "floating literal out of range; use infinity explicitly",
+            ));
+        }
+    } else {
+        let v = integer_literal(n)
+            .ok_or_else(|| error(l, "invalid integer literal"))?;
+        let max = if s.signed() {
+            (1u128 << (s.bits() - 1)) - 1
+        } else {
+            (1u128 << s.bits()) - 1
+        };
+        if v > max {
+            return Err(error(l, format!("literal exceeds {}", s.name())));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn compatible(got: &Ty, want: &Ty) -> bool {
     got == want || matches!((got,want),(Ty::Ref(a,true),Ty::Ref(b,false)) if a==b)
 }
@@ -1145,27 +1182,7 @@ impl<'a> Check<'a> {
                     },
                 );
                 let s = t.scalar().unwrap();
-                if s.float() {
-                    let f = float_literal(n, s)
-                        .ok_or_else(|| error(l, "invalid floating literal"))?;
-                    if !f.is_finite() {
-                        return Err(error(
-                            l,
-                            "floating literal out of range; use infinity explicitly",
-                        ));
-                    }
-                } else {
-                    let v = integer_literal(n)
-                        .ok_or_else(|| error(l, "invalid integer literal"))?;
-                    let max = if s.signed() {
-                        (1u128 << (s.bits() - 1)) - 1
-                    } else {
-                        (1u128 << s.bits()) - 1
-                    };
-                    if v > max {
-                        return Err(error(l, format!("literal exceeds {}", s.name())));
-                    }
-                }
+                check_literal(n, s, l)?;
                 t
             }
             Op::Await(a) => {
@@ -2230,7 +2247,7 @@ impl<'a> Check<'a> {
             "buffer" | "buffer_aligned" => {
                 arity(if n == "buffer" { 1 } else { 2 })?;
                 let t = type_arg()?;
-                if !zeroable(&t, self.records) && !matches!(&args[0].op,Op::Number(n) if n=="0") {
+                if !zeroable(&t, self.records) && !matches!(&args[0].op, Op::Number(n) if integer_literal(n) == Some(0)) {
                     return Err(error(l,"element type requires explicit initialization; create an empty buffer and push values"));
                 }
                 validate_ty(&t, self.records, l)?;
@@ -2361,10 +2378,9 @@ impl<'a> Check<'a> {
             "slice" | "mut_slice" => {
                 arity(3)?;
                 let range = match (&args[1].op, &args[2].op) {
-                    (Op::Number(a), Op::Number(b)) => a
-                        .parse::<usize>()
-                        .ok()
-                        .zip(b.parse::<usize>().ok())
+                    (Op::Number(a), Op::Number(b)) => integer_literal(a)
+                        .zip(integer_literal(b))
+                        .and_then(|(a, b)| Some((usize::try_from(a).ok()?, usize::try_from(b).ok()?)))
                         .and_then(|(a, b)| a.checked_add(b).map(|end| (a, end))),
                     _ => None,
                 };

@@ -462,6 +462,25 @@ REVIEWED_VM_SLOT_UPDATES = {
 }
 
 
+REVIEWED_FRAME_SAFETY_UPDATES = {
+    "crates/dlm_core/src/native/check.rs": (
+        REVIEWED_LITERAL_UPDATES["crates/dlm_core/src/native/check.rs"][0],
+        "5a285ae9dde024953c31075ecaf8f4d41d2edf6bd40431028825a1ef582777ff",
+        "Apply the same integer literal rules to buffer sizes and slice loans. Keep Send restrictions separate from frame storage.",
+    ),
+    "crates/dlm_core/src/native/emit.rs": (
+        REVIEWED_LITERAL_UPDATES["crates/dlm_core/src/native/emit.rs"][0],
+        "7cb16fdf250969f75ed800aa5dc3da85317cfe9e39c612e552fd2356141394da",
+        "Emit zero-prefixed decimal literals in base ten and sequence operands without cloning subtrees.",
+    ),
+    "crates/dlm_core/src/native/vm.rs": (
+        REVIEWED_VM_SLOT_UPDATES["crates/dlm_core/src/native/vm.rs"][0],
+        "7daeabb26a3d88928aa85446eed55f9cf1ab832d127fa7a49bfbcfdcda7b44ac",
+        "Match C aggregate copies, move semantics, element alignment and buffer initialization and disposal.",
+    ),
+}
+
+
 # The ordering is deliberate: historical reasons remain stable, including
 # entries whose successor is also explicitly reviewed.
 REVIEWED_UPDATE_GROUPS = (
@@ -481,6 +500,7 @@ REVIEWED_UPDATE_GROUPS = (
     (REVIEWED_SYNC_CFG_UPDATES, None),
     (REVIEWED_LITERAL_UPDATES, "Borrow native numeric literals without separators and share separator handling across checking, emission and execution."),
     (REVIEWED_VM_SLOT_UPDATES, None),
+    (REVIEWED_FRAME_SAFETY_UPDATES, None),
 )
 
 
