@@ -481,6 +481,20 @@ REVIEWED_FRAME_SAFETY_UPDATES = {
 }
 
 
+REVIEWED_GROUPED_SIMD_UPDATES = {
+    "crates/dlm_core/src/native/build.rs": (
+        REVIEWED_ASYNC_CFG_UPDATES["crates/dlm_core/src/native/build.rs"][0],
+        "9adcdf9e109a2d164d6a0fec797e789d95bd258c0f697a8a048085e2d5e89b0f",
+        "Forward the optional SIMD report through the same verified native build path.",
+    ),
+    "crates/dlm_core/src/native/emit.rs": (
+        REVIEWED_FRAME_SAFETY_UPDATES["crates/dlm_core/src/native/emit.rs"][0],
+        "01234ed94a79950f1cbcbc5ed4d5804796ee3930f2db32cbe5ffca61189f38e5",
+        "Emit guarded groups of pointwise float assignments with the original scalar region as fallback.",
+    ),
+}
+
+
 # The ordering is deliberate: historical reasons remain stable, including
 # entries whose successor is also explicitly reviewed.
 REVIEWED_UPDATE_GROUPS = (
@@ -501,6 +515,7 @@ REVIEWED_UPDATE_GROUPS = (
     (REVIEWED_LITERAL_UPDATES, "Borrow native numeric literals without separators and share separator handling across checking, emission and execution."),
     (REVIEWED_VM_SLOT_UPDATES, None),
     (REVIEWED_FRAME_SAFETY_UPDATES, None),
+    (REVIEWED_GROUPED_SIMD_UPDATES, None),
 )
 
 

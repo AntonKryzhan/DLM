@@ -70,6 +70,65 @@ fn build_produces_a_native_executable() {
 }
 
 #[test]
+fn native_opt_report_is_opt_in_and_preserves_c_output() {
+    let dir = std::env::temp_dir().join(format!("dlm_cli_opt_report_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("motion.dlm");
+    let c = dir.join("motion.c");
+    std::fs::write(&src, r#"module motion
+native {
+    fn advance(x: &mut Buffer<F32>, y: &mut Buffer<F32>, n: USize, dt: F32) -> Unit {
+        for i in 0..n { x[i] = x[i] + dt; y[i] = y[i] + dt; }
+        for i in 1..n { x[i] = x[i-1]; }
+    }
+    async fn suspended(n: USize) -> Unit {
+        for i in 0..n { await yield_now(); }
+    }
+    fn weights(x: &mut Buffer<F32>) -> Unit {
+        for i in 0..5 { x[i] = x[i] * 0.5; }
+    }
+    fn block(x: &mut Buffer<F32>) -> Unit {
+        for i in 7..15 { x[i] = x[i] + 1.0; }
+        for i in 0..3 { x[i] = 0.0; }
+    }
+    fn main() -> Unit {}
+}"#).unwrap();
+    let build = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dlm")).args(["build", "--c-only"])
+            .arg(&src).arg("-o").arg(dir.join("motion")).args(args).output().unwrap()
+    };
+    let quiet = build(&[]);
+    assert!(quiet.status.success(), "{}", String::from_utf8_lossy(&quiet.stderr));
+    assert!(quiet.stderr.is_empty());
+    let original = std::fs::read(&c).unwrap();
+    let reported = build(&["--opt-report"]);
+    let lines = String::from_utf8_lossy(&reported.stderr);
+    assert!(reported.status.success(), "{lines}");
+    assert_eq!(quiet.stdout, reported.stdout);
+    assert_eq!(original, std::fs::read(&c).unwrap());
+    assert!(lines.contains(":4 advance cpu=auto guarded F32 stores=2 inputs=2"), "{lines}");
+    assert!(lines.contains(":5 advance cpu=auto scalar non-unit-index"), "{lines}");
+    assert!(lines.contains(":8 suspended cpu=auto scalar async-frame"), "{lines}");
+    assert!(lines.contains("weights cpu=auto guarded F32 stores=1 inputs=1 max-bytes=16"), "{lines}");
+    assert!(lines.contains("block cpu=auto guarded F32 stores=1 inputs=1 max-bytes=32"), "{lines}");
+    assert!(lines.contains("block cpu=auto scalar short-trip-count"), "{lines}");
+    let text = String::from_utf8(original).unwrap();
+    assert!(!text.contains("dn_v32_weights("));
+    assert!(text.contains("dn_v32_block(") && !text.contains("dn_v64_block("));
+    let scalar = build(&["--cpu", "scalar", "--opt-report"]);
+    let lines = String::from_utf8_lossy(&scalar.stderr);
+    assert!(scalar.status.success(), "{lines}");
+    assert!(lines.contains(":4 advance cpu=scalar scalar cpu-profile"), "{lines}");
+    assert!(!lines.contains("guarded"), "{lines}");
+
+    std::fs::write(&src, "module motion\ntheory T {\n    fn main() -> Nat = 0\n}\n").unwrap();
+    let ordinary = build(&["--opt-report"]);
+    assert_eq!(ordinary.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&ordinary.stderr).contains("--opt-report requires a native build"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn build_checks_machine_arithmetic_before_emission() {
     let dir = std::env::temp_dir().join(format!("dlm_cli_arithmetic_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

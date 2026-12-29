@@ -76,6 +76,16 @@ pub fn cpu_profile(name: &str) -> Result<u8, Diagnostic> {
 }
 
 pub fn build(m: &Mir, out: &Path, options: &Options, c_only: bool) -> Result<PathBuf, Diagnostic> {
+    build_with_report(m, out, options, c_only, None)
+}
+
+pub fn build_with_report(
+    m: &Mir,
+    out: &Path,
+    options: &Options,
+    c_only: bool,
+    report: Option<&mut String>,
+) -> Result<PathBuf, Diagnostic> {
     // Verify a second time at the backend trust boundary: public Rust callers
     // cannot forge a MIR to bypass source ownership or representation checks.
     let (verified, plan) = check::check_prepared(m.unit.clone()).map_err(|d| d.into_iter().next().unwrap())?;
@@ -127,7 +137,9 @@ pub fn build(m: &Mir, out: &Path, options: &Options, c_only: bool) -> Result<Pat
     }
     let cpath = PathBuf::from(format!("{}.c", dest.display()));
     let hpath = PathBuf::from(format!("{}.h", dest.display()));
-    let mut generated = emit::emit_prepared(m, &plan, options.artifact == Artifact::Executable);
+    let mut generated = emit::emit_prepared(
+        m, &plan, options.artifact == Artifact::Executable, &options.cpu, report,
+    );
     if c_only && profile != 0 {
         generated.insert_str(0, &format!("#ifndef DN_CPU_PROFILE\n#define DN_CPU_PROFILE {profile}\n#endif\n"));
     }

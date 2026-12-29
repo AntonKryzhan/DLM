@@ -101,7 +101,8 @@ fn async_functions(m: &Mir, plan: &ExecutionPlan) -> String {
             params: BTreeMap::new(),
             loops: Vec::new(),
             frame: true,
-            vector_loop: false,
+            loop_bytes: 0,
+            report: None,
             range_proofs: false,
             intervals: check::USizeIntervals::new(),
         };

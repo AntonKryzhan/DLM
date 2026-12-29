@@ -110,9 +110,9 @@ __attribute__((target("avx512vnni"))) static void dn_dot_u8_i8_512(void *dst,con
 
 // Specialize a whole kernel, never the struct ABI of its arguments. The
 // width is a ceiling. Short vectors stay narrow even on a wider host.
-fn simd_function(out: &mut String, f: &Function, vector_loop: bool, body: &str) {
+fn simd_function(out: &mut String, f: &Function, loop_bytes: usize, body: &str) {
     use SimdOp::*;
-    let (mut width, mut bw, mut fma) = (if vector_loop { 64 } else { 0 }, false, false);
+    let (mut width, mut bw, mut fma) = (loop_bytes, false, false);
     if let Some(b) = &f.body {
         simd::visit(b, &mut |op, e, args| {
             if op.instruction().is_some() || matches!(op, Profile | Has | Lut) {

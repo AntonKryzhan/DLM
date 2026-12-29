@@ -437,6 +437,7 @@ fn run_build(args: &[String]) {
     let mut path: Option<String> = None;
     let mut output: Option<String> = None;
     let mut emit_ir = false;
+    let mut opt_report = None;
     let mut c_only = false;
     let mut check_overflow = false;
     let mut require_no_overflow = false;
@@ -447,6 +448,7 @@ fn run_build(args: &[String]) {
             "--allow-axioms" | "--research" => policy = CheckPolicy::research(),
             "--allow-unsafe" => policy = CheckPolicy::allow_unsafe(),
             "--emit-ir" => emit_ir = true,
+            "--opt-report" => opt_report = Some(String::new()),
             "--c-only" => c_only = true,
             "--check-overflow" => check_overflow = true,
             "--require-no-overflow" => { check_overflow = true; require_no_overflow = true; }
@@ -559,11 +561,24 @@ fn run_build(args: &[String]) {
                 dlm_core::native::build::Artifact::Plugin => format!("{base}.plugin"),
             }
         });
-        match dlm_core::native::build::build(&ir.native, std::path::Path::new(&output), &native_options, c_only) {
+        let result = dlm_core::native::build::build_with_report(
+            &ir.native, std::path::Path::new(&output), &native_options, c_only, opt_report.as_mut(),
+        );
+        if let Some(report) = opt_report {
+            if report.is_empty() && result.is_ok() {
+                eprintln!("simd: no counted loops");
+            } else {
+                eprint!("{report}");
+            }
+        }
+        match result {
             Ok(artifact) => println!("DLM build: {path} -> {}", artifact.display()),
             Err(diagnostic) => { eprint!("{diagnostic}"); process::exit(1); }
         }
         return;
+    }
+    if opt_report.is_some() {
+        eprintln!("error: --opt-report requires a native build"); process::exit(2);
     }
     if native_optimization {
         eprintln!("error: --lto and PGO currently apply only to native builds"); process::exit(2);
@@ -768,6 +783,7 @@ fn print_usage_and_exit(code: i32) -> ! {
     eprintln!("  dlm --version");
     eprintln!("options:");
     eprintln!("  --lib <dir>   search <dir> for imported modules (repeatable; also DLM_PATH)");
+    eprintln!("  --opt-report  report native loop SIMD decisions on stderr (also with --c-only)");
     process::exit(code);
 }
 

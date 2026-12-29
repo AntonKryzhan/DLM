@@ -764,7 +764,8 @@ struct Emitter<'a> {
     params: BTreeMap<String, String>,
     loops: Vec<usize>,
     frame: bool,
-    vector_loop: bool,
+    loop_bytes: usize,
+    report: Option<SimdReport<'a>>,
     range_proofs: bool,
     intervals: check::USizeIntervals,
 }
@@ -1478,14 +1479,14 @@ impl Emitter<'_> {
                 let Node::Eval(index, a) = &g.nodes[*pc] else { unreachable!() };
                 let Node::Eval(_, b) = &g.nodes[*pc + 1] else { unreachable!() };
                 let n = &g.slots[*index].name;
+                let line = a.line;
                 let range = if self.range_proofs { check::usize_loop_interval(a, b, &self.intervals) } else { None };
                 let a = self.sync_expr(g, a);
                 let b = self.sync_expr(g, b);
                 let lim = self.tmp();
                 let start = self.tmp();
-                let vector = self.simd_loop(n, &start, &lim, g, body);
-                self.vector_loop |= vector.is_some();
-                let vector = vector.unwrap_or_default();
+                let max_len = range.map(|(lo, hi)| hi - lo + 1);
+                let vector = self.simd_loop(n, &start, &lim, g, body, line, max_len);
                 self.loops.push(self.locals.len());
                 if let Some(range) = range {
                     self.intervals.insert(n.clone(), range);
@@ -1530,10 +1531,12 @@ fn abi_signature(f: &Function, name: &str) -> String {
 pub fn emit(m: &Mir, executable: bool) -> String {
     let plan = ExecutionPlan::new(m);
     plan.verify().expect("checked native control flow");
-    emit_prepared(m, &plan, executable)
+    emit_prepared(m, &plan, executable, "auto", None)
 }
 
-pub(super) fn emit_prepared(m: &Mir, plan: &ExecutionPlan, executable: bool) -> String {
+pub(super) fn emit_prepared(
+    m: &Mir, plan: &ExecutionPlan, executable: bool, cpu: &str, mut report: Option<&mut String>,
+) -> String {
     let gui = all_types(m).contains(&Ty::Window);
     let os = m.unit.functions.iter().any(|f| f.library.as_deref() == Some("dlm.os.v1"));
     let http = m.unit.functions.iter().any(|f| f.library.as_deref() == Some("dlm.http.v1"));
@@ -1682,6 +1685,14 @@ pub(super) fn emit_prepared(m: &Mir, plan: &ExecutionPlan, executable: bool) -> 
     out.push_str(&parallel_helpers(m, &all));
     out.push_str(&shared_helpers(m));
     out.push_str(&async_functions(m, plan));
+    if let Some(text) = report.as_deref_mut() {
+        let mut log = SimdReport { cpu, text };
+        for f in m.unit.functions.iter().filter(|f| f.async_) {
+            if let Some(body) = &f.body {
+                log.async_loops(f, body);
+            }
+        }
+    }
     for f in m
         .unit
         .functions
@@ -1698,7 +1709,8 @@ pub(super) fn emit_prepared(m: &Mir, plan: &ExecutionPlan, executable: bool) -> 
             params: BTreeMap::new(),
             loops: vec![],
             frame: false,
-            vector_loop: false,
+            loop_bytes: 0,
+            report: report.as_deref_mut().map(|text| SimdReport { cpu, text }),
             range_proofs: check::range_proofs_enabled(f),
             intervals: check::USizeIntervals::new(),
         };
@@ -1723,7 +1735,7 @@ pub(super) fn emit_prepared(m: &Mir, plan: &ExecutionPlan, executable: bool) -> 
         };
         let cleanup = e.cleanup(0);
         let end = if f.ret == Ty::Unit { "return 0;" } else { "dn_fail(\"missing native return\");" };
-        simd_function(&mut out, f, e.vector_loop, &format!("{body}\n{cleanup}{end}"));
+        simd_function(&mut out, f, e.loop_bytes, &format!("{body}\n{cleanup}{end}"));
         let mut wrappers = vec![(format!("dn_cb_{}", f.name), "static")];
         if let Some(s) = &f.export {
             wrappers.push((s.clone(), "DN_EXPORT"));
