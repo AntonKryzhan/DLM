@@ -165,6 +165,11 @@ fn the_repository_project_checks() {
             assert_eq!(audit.status, AuditStatus::Unsafe);
             let trust = match entry.path.file_name().and_then(|p| p.to_str()) { Some("native_font.dlm") => "dlm.font.v1", Some("native_library.dlm" | "native_os.dlm") => "dlm.os.v1", Some("dln_experiment.dlm") => "dlm.channel_lab.v1", Some("sql.dlm") => "dlm.db.v1", Some("http_server.dlm" | "http_tasks.dlm") => "dlm.http.v1", Some("dln_gateway.dlm" | "dln_continuity.dlm" | "dln_proxy.dlm" | "dln_vpn.dlm") => "dlm.gateway.v1", _ => "dlm.net.v1" };
             assert!(audit.tainted_values.iter().any(|v| v.contains(trust)));
+        } else if entry.path.file_name().and_then(|p| p.to_str()) == Some("batch_gpu.dlm") {
+            assert_eq!(audit.status, AuditStatus::Unsafe);
+            for provider in ["dlm.gpu.v1", "dlm.os.v1"] {
+                assert!(audit.tainted_values.iter().any(|v| v.contains(provider)), "{provider}");
+            }
         } else if entry.path.file_name().and_then(|p| p.to_str()) == Some("riemann.dlm") {
             assert_eq!(audit.status, AuditStatus::AxiomDependent);
             assert!(audit.components.contains(&TrustedComponent::ExternalLean));

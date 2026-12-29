@@ -823,6 +823,7 @@ fn print_usage_and_exit(code: i32) -> ! {
     eprintln!("  --opt-report  report native loop SIMD decisions on stderr (also with --c-only)");
     eprintln!("  --spirv-kernel <fn> --spirv-mode <mode> -o <file.spv>  compile ThreadSafe U32 via glslangValidator and spirv-val");
     eprintln!("    map, mask, subgroup, [subgroup-]reduce, [subgroup-]scan, [subgroup-]compact");
+    eprintln!("    compact-include with --spirv-scatter emits a .glsl library for a 64-lane compute pass with host-owned bindings");
     eprintln!("    reduce sums 64 lanes per group. scan writes exclusive offsets then group totals (U32 wrapping)");
     eprintln!("    compact emits selected indices for up to 4096 items, using group offsets plus sentinel at the binding after output");
     eprintln!("    --spirv-scatter <fn>  compact selected indices through fn(USize,U32...)->U32, scalar arguments follow kernel constants");

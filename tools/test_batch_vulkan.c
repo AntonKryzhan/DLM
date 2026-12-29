@@ -13,6 +13,10 @@
 // Optional comparison against an external, unmodified AKEngine shader:
 //   glslangValidator -V --target-env vulkan1.1 "$AK_ROOT/assets/shaders/ak_visibility.comp" -o ak_visibility.spv
 //   spirv-val --target-env vulkan1.1 ak_visibility.spv && ./test_batch_vulkan ak_visibility.spv
+// Standalone AKEngine graph check, independent of the DLM map test artifacts:
+//   glslangValidator -V --target-env vulkan1.1 tools/test_batch_indirect.vert -o indirect.spv
+//   ./test_batch_vulkan --frame baseline.spv candidate.spv indirect.spv
+//   ./test_batch_vulkan --frame-emit baseline.spv emit_only.spv indirect.spv [subgroup.spv]
 #include <vulkan/vulkan.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -53,7 +57,7 @@ static void require(bool ok, const char *why) {
     }
 }
 
-static uint32_t select_queue(VkInstance instance) {
+static uint32_t select_queue(VkInstance instance, bool frame) {
     uint32_t n = 0;
     VK(vkEnumeratePhysicalDevices(instance, &n, NULL));
     require(n != 0, "No Vulkan devices found");
@@ -64,6 +68,11 @@ static uint32_t select_queue(VkInstance instance) {
         VkPhysicalDeviceProperties props;
         vkGetPhysicalDeviceProperties(devices[i], &props);
         if (props.apiVersion < VK_API_VERSION_1_1) continue;
+        if (frame) {
+            VkPhysicalDeviceFeatures features;
+            vkGetPhysicalDeviceFeatures(devices[i], &features);
+            if (!features.drawIndirectFirstInstance || !features.vertexPipelineStoresAndAtomics) continue;
+        }
         uint32_t count = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &count, NULL);
         VkQueueFamilyProperties *families = calloc(count, sizeof(*families));
@@ -71,6 +80,7 @@ static uint32_t select_queue(VkInstance instance) {
         vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &count, families);
         for (uint32_t j = 0; j < count; ++j) {
             if (!(families[j].queueFlags & VK_QUEUE_COMPUTE_BIT)) continue;
+            if (frame && !(families[j].queueFlags & VK_QUEUE_GRAPHICS_BIT)) continue;
             physical = devices[i];
             free(families);
             free(devices);
@@ -79,14 +89,15 @@ static uint32_t select_queue(VkInstance instance) {
         free(families);
     }
     free(devices);
-    fprintf(stderr, "No Vulkan 1.1 compute queue\n");
+    fprintf(stderr, "No Vulkan 1.1 %s queue\n", frame ?
+            "graphics+compute with indirect first instance and vertex atomics" : "compute");
     exit(2);
 }
 
-static Storage storage(VkDeviceSize bytes) {
+static Storage make_storage(VkDeviceSize bytes, VkBufferUsageFlags usage) {
     Storage b = {0};
     VkBufferCreateInfo ci = {
-        TYPE(BUFFER_CREATE_INFO), .size = bytes, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+        TYPE(BUFFER_CREATE_INFO), .size = bytes, .usage = usage
     };
     VK(vkCreateBuffer(device, &ci, NULL, &b.buffer));
     VkMemoryRequirements req;
@@ -109,13 +120,17 @@ static Storage storage(VkDeviceSize bytes) {
     return b;
 }
 
+static Storage storage(VkDeviceSize bytes) {
+    return make_storage(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+}
+
 static void release(Storage b) {
     vkUnmapMemory(device, b.memory);
     vkDestroyBuffer(device, b.buffer, NULL);
     vkFreeMemory(device, b.memory, NULL);
 }
 
-static VkPipeline pipeline(const char *path) {
+static VkShaderModule shader_module(const char *path) {
     FILE *file = fopen(path, "rb");
     if (!file) {
         perror(path);
@@ -134,6 +149,11 @@ static VkPipeline pipeline(const char *path) {
     VkShaderModule module;
     VK(vkCreateShaderModule(device, &ci, NULL, &module));
     free(words);
+    return module;
+}
+
+static VkPipeline pipeline(const char *path) {
+    VkShaderModule module = shader_module(path);
     VkComputePipelineCreateInfo pc = {
         TYPE(COMPUTE_PIPELINE_CREATE_INFO), .layout = layout,
         .stage = {TYPE(PIPELINE_SHADER_STAGE_CREATE_INFO), .stage = VK_SHADER_STAGE_COMPUTE_BIT,
@@ -145,12 +165,30 @@ static VkPipeline pipeline(const char *path) {
     return pipe;
 }
 
-static void submit(VkPipeline pipe, const uint32_t *args, uint32_t x, uint32_t y, uint32_t z) {
+static void begin_commands(void) {
     VK(vkResetCommandBuffer(cmd, 0));
     VkCommandBufferBeginInfo bi = {
         TYPE(COMMAND_BUFFER_BEGIN_INFO), .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
     };
     VK(vkBeginCommandBuffer(cmd, &bi));
+}
+
+static void finish_commands(VkPipelineStageFlags stages) {
+    VkMemoryBarrier after = {
+        TYPE(MEMORY_BARRIER), .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_HOST_READ_BIT
+    };
+    vkCmdPipelineBarrier(cmd, stages, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &after, 0, NULL, 0, NULL);
+    VK(vkEndCommandBuffer(cmd));
+    VkSubmitInfo submit = {TYPE(SUBMIT_INFO), .commandBufferCount = 1, .pCommandBuffers = &cmd};
+    VK(vkResetFences(device, 1, &fence));
+    VK(vkQueueSubmit(queue, 1, &submit, fence));
+    VK(vkWaitForFences(device, 1, &fence, VK_TRUE, stages == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT ?
+                       10000000000ull : 180000000000ull));
+}
+
+static void submit(VkPipeline pipe, const uint32_t *args, uint32_t x, uint32_t y, uint32_t z) {
+    begin_commands();
     VkMemoryBarrier before = {
         TYPE(MEMORY_BARRIER), .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT,
         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
@@ -161,17 +199,7 @@ static void submit(VkPipeline pipe, const uint32_t *args, uint32_t x, uint32_t y
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &descriptor, 0, NULL);
     vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 5 * sizeof(uint32_t), args);
     vkCmdDispatch(cmd, x, y, z);
-    VkMemoryBarrier after = {
-        TYPE(MEMORY_BARRIER), .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_HOST_READ_BIT
-    };
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                         0, 1, &after, 0, NULL, 0, NULL);
-    VK(vkEndCommandBuffer(cmd));
-    VkSubmitInfo submit = {TYPE(SUBMIT_INFO), .commandBufferCount = 1, .pCommandBuffers = &cmd};
-    VK(vkResetFences(device, 1, &fence));
-    VK(vkQueueSubmit(queue, 1, &submit, fence));
-    VK(vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ull));
+    finish_commands(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 }
 
 static void dispatch(VkPipeline pipe, const uint32_t *args, uint32_t src, uint32_t dst,
@@ -371,15 +399,20 @@ static void compare_visibility(const char *path, bool use_subgroups) {
     release(scene);
 }
 
+#include "test_ak_frame.h"
+
 int main(int argc, char **argv) {
-    require(argc <= 2, "usage: test_batch_vulkan [ak_visibility.spv]");
+    bool emit_only = argc >= 2 && strcmp(argv[1], "--frame-emit") == 0;
+    bool frame = (argc == 5 || argc == 6) && (emit_only || strcmp(argv[1], "--frame") == 0);
+    require(frame || (argc <= 2 && !emit_only && (argc == 1 || strcmp(argv[1], "--frame") != 0)),
+            "usage: test_batch_vulkan [ak_visibility.spv | --frame[-emit] baseline.spv candidate.spv indirect.spv [subgroup.spv]]");
     VkApplicationInfo app = {
         TYPE(APPLICATION_INFO), .pApplicationName = "DLM batch oracle", .apiVersion = VK_API_VERSION_1_1
     };
     VkInstanceCreateInfo ic = {TYPE(INSTANCE_CREATE_INFO), .pApplicationInfo = &app};
     VkInstance instance;
     VK(vkCreateInstance(&ic, NULL, &instance));
-    uint32_t family = select_queue(instance);
+    uint32_t family = select_queue(instance, frame);
     VkPhysicalDeviceSubgroupProperties subgroup = {TYPE(PHYSICAL_DEVICE_SUBGROUP_PROPERTIES)};
     VkPhysicalDeviceProperties2 props = {TYPE(PHYSICAL_DEVICE_PROPERTIES_2), .pNext = &subgroup};
     vkGetPhysicalDeviceProperties2(physical, &props);
@@ -393,8 +426,15 @@ int main(int argc, char **argv) {
         TYPE(DEVICE_QUEUE_CREATE_INFO), .queueFamilyIndex = family,
         .queueCount = 1, .pQueuePriorities = &priority
     };
+    VkPhysicalDeviceFeatures enabled = {0};
+    if (frame) {
+        VkPhysicalDeviceFeatures available;
+        vkGetPhysicalDeviceFeatures(physical, &available);
+        enabled.drawIndirectFirstInstance = enabled.vertexPipelineStoresAndAtomics = VK_TRUE;
+        enabled.multiDrawIndirect = available.multiDrawIndirect;
+    }
     VkDeviceCreateInfo dc = {
-        TYPE(DEVICE_CREATE_INFO), .queueCreateInfoCount = 1, .pQueueCreateInfos = &qc
+        TYPE(DEVICE_CREATE_INFO), .pEnabledFeatures = &enabled, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qc
     };
     VK(vkCreateDevice(physical, &dc, NULL, &device));
     vkGetDeviceQueue(device, family, 0, &queue);
@@ -411,14 +451,12 @@ int main(int argc, char **argv) {
     VK(vkAllocateCommandBuffers(device, &ca, &cmd));
     VkFenceCreateInfo fi = {TYPE(FENCE_CREATE_INFO)};
     VK(vkCreateFence(device, &fi, NULL, &fence));
-    flags = storage(BYTES);
-    result = storage(BYTES);
-    offsets = storage(BYTES);
     VkDescriptorSetLayoutBinding bindings[4];
     for (unsigned i = 0; i < COUNT(bindings); ++i) {
         bindings[i] = (VkDescriptorSetLayoutBinding){
             .binding = i == 3 ? 4 : i, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT
+            .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT |
+                ((frame && i == 3) ? VK_SHADER_STAGE_VERTEX_BIT : 0)
         };
     }
     VkDescriptorSetLayoutCreateInfo ls = {
@@ -443,34 +481,46 @@ int main(int argc, char **argv) {
         .pushConstantRangeCount = 1, .pPushConstantRanges = &range
     };
     VK(vkCreatePipelineLayout(device, &pl, NULL, &layout));
-    run("map.spv", MAP);
-    run("mask.spv", MASK);
-    if (supported) run("subgroup.spv", MASK);
-    else puts("subgroup.spv skipped, compute basic and ballot required");
-    run("reduce.spv", REDUCE);
-    run("scan.spv", SCAN);
-    run("compact.spv", COMPACT);
-    run("compact-map.spv", PROJECT);
-    if (argc == 2) compare_visibility(argv[1], false);
-    needed = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
-    if ((subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
-        (subgroup.supportedOperations & needed) == needed) {
-        run("subgroup-reduce.spv", REDUCE);
-        if (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) {
-            run("subgroup-scan.spv", SCAN);
-            run("subgroup-compact.spv", COMPACT);
-            run("subgroup-compact-map.spv", PROJECT);
-            if (argc == 2) compare_visibility(argv[1], true);
-        } else puts("subgroup scan and compact skipped, shuffle required");
-    } else puts("subgroup collectives skipped, compute basic and arithmetic required");
+    if (frame) {
+        needed |= VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+        bool optimized = supported && (subgroup.supportedOperations & needed) == needed;
+        if (argc == 6 && !optimized) puts("AK subgroup skipped, compute basic+ballot+arithmetic+shuffle required");
+        compare_graph(set, argv[2], argv[3], argv[4], emit_only,
+                      enabled.multiDrawIndirect ? props.properties.limits.maxDrawIndirectCount : 1,
+                      argc == 6 && optimized ? argv[5] : NULL);
+    } else {
+        flags = storage(BYTES);
+        result = storage(BYTES);
+        offsets = storage(BYTES);
+        run("map.spv", MAP);
+        run("mask.spv", MASK);
+        if (supported) run("subgroup.spv", MASK);
+        else puts("subgroup.spv skipped, compute basic and ballot required");
+        run("reduce.spv", REDUCE);
+        run("scan.spv", SCAN);
+        run("compact.spv", COMPACT);
+        run("compact-map.spv", PROJECT);
+        if (argc == 2) compare_visibility(argv[1], false);
+        needed = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+        if ((subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+            (subgroup.supportedOperations & needed) == needed) {
+            run("subgroup-reduce.spv", REDUCE);
+            if (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) {
+                run("subgroup-scan.spv", SCAN);
+                run("subgroup-compact.spv", COMPACT);
+                run("subgroup-compact-map.spv", PROJECT);
+                if (argc == 2) compare_visibility(argv[1], true);
+            } else puts("subgroup scan and compact skipped, shuffle required");
+        } else puts("subgroup collectives skipped, compute basic and arithmetic required");
+        release(flags);
+        release(result);
+        release(offsets);
+    }
     vkDestroyPipelineLayout(device, layout, NULL);
     vkDestroyDescriptorPool(device, dpool, NULL);
     vkDestroyDescriptorSetLayout(device, set, NULL);
     vkDestroyFence(device, fence, NULL);
     vkDestroyCommandPool(device, pool, NULL);
-    release(flags);
-    release(result);
-    release(offsets);
     vkDestroyDevice(device, NULL);
     vkDestroyInstance(instance, NULL);
     return 0;
