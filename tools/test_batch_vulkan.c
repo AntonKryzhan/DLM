@@ -1,10 +1,18 @@
 // Standalone Vulkan 1.1 oracle. Run at the repository root with dlm,
 // glslangValidator and spirv-val on PATH and Vulkan development headers.
-//   for mode in map mask subgroup; do
-//     dlm build lib/std/batch.dlm --spirv-kernel batch_match_flags --spirv-mode "$mode" -o "$mode.spv" || exit 1
+//   for mode in map mask subgroup reduce subgroup-reduce scan subgroup-scan compact subgroup-compact; do
+//     kernel=batch_match_flags
+//     case "$mode" in *scan) kernel=batch_read_u32 ;; esac
+//     dlm build lib/std/batch.dlm --spirv-kernel "$kernel" --spirv-mode "$mode" -o "$mode.spv" || exit 1
+//   done
+//   for mode in compact subgroup-compact; do
+//     dlm build lib/std/batch.dlm --spirv-kernel batch_match_flags --spirv-mode "$mode" --spirv-scatter batch_index_offset -o "$mode-map.spv" || exit 1
 //   done
 //   cc -std=c11 -O2 tools/test_batch_vulkan.c -lvulkan -o test_batch_vulkan
 //   ./test_batch_vulkan
+// Optional comparison against an external, unmodified AKEngine shader:
+//   glslangValidator -V --target-env vulkan1.1 "$AK_ROOT/assets/shaders/ak_visibility.comp" -o ak_visibility.spv
+//   spirv-val --target-env vulkan1.1 ak_visibility.spv && ./test_batch_vulkan ak_visibility.spv
 #include <vulkan/vulkan.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -22,7 +30,7 @@
     } \
 } while (0)
 
-enum { CAP = 2304, BYTES = CAP * sizeof(uint32_t) };
+enum { CAP = 4224, BYTES = CAP * sizeof(uint32_t) };
 typedef struct {
     VkBuffer buffer;
     VkDeviceMemory memory;
@@ -36,7 +44,7 @@ static VkDescriptorSet descriptor;
 static VkPipelineLayout layout;
 static VkCommandBuffer cmd;
 static VkFence fence;
-static Storage flags, result;
+static Storage flags, result, offsets;
 
 static void require(bool ok, const char *why) {
     if (!ok) {
@@ -75,10 +83,10 @@ static uint32_t select_queue(VkInstance instance) {
     exit(2);
 }
 
-static Storage storage(void) {
+static Storage storage(VkDeviceSize bytes) {
     Storage b = {0};
     VkBufferCreateInfo ci = {
-        TYPE(BUFFER_CREATE_INFO), .size = BYTES, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+        TYPE(BUFFER_CREATE_INFO), .size = bytes, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
     };
     VK(vkCreateBuffer(device, &ci, NULL, &b.buffer));
     VkMemoryRequirements req;
@@ -96,7 +104,7 @@ static Storage storage(void) {
     VK(vkAllocateMemory(device, &ai, NULL, &b.memory));
     VK(vkBindBufferMemory(device, b.buffer, b.memory, 0));
     void *ptr = NULL;
-    VK(vkMapMemory(device, b.memory, 0, BYTES, 0, &ptr));
+    VK(vkMapMemory(device, b.memory, 0, bytes, 0, &ptr));
     b.mapped = ptr;
     return b;
 }
@@ -137,20 +145,8 @@ static VkPipeline pipeline(const char *path) {
     return pipe;
 }
 
-static void dispatch(VkPipeline pipe, const uint32_t *args, uint32_t src, uint32_t dst,
-                     uint32_t x, uint32_t y, uint32_t z) {
+static void submit(VkPipeline pipe, const uint32_t *args, uint32_t x, uint32_t y, uint32_t z) {
     VK(vkResetCommandBuffer(cmd, 0));
-    VkDescriptorBufferInfo buffers[] = {
-        {flags.buffer, 0, src * sizeof(uint32_t)}, {result.buffer, 0, dst * sizeof(uint32_t)}
-    };
-    VkWriteDescriptorSet writes[2];
-    for (unsigned i = 0; i < COUNT(writes); ++i) {
-        writes[i] = (VkWriteDescriptorSet){
-            TYPE(WRITE_DESCRIPTOR_SET), .dstSet = descriptor, .dstBinding = i, .descriptorCount = 1,
-            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffers[i]
-        };
-    }
-    vkUpdateDescriptorSets(device, COUNT(writes), writes, 0, NULL);
     VkCommandBufferBeginInfo bi = {
         TYPE(COMMAND_BUFFER_BEGIN_INFO), .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
     };
@@ -163,7 +159,7 @@ static void dispatch(VkPipeline pipe, const uint32_t *args, uint32_t src, uint32
                          0, 1, &before, 0, NULL, 0, NULL);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &descriptor, 0, NULL);
-    vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 3 * sizeof(uint32_t), args);
+    vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 5 * sizeof(uint32_t), args);
     vkCmdDispatch(cmd, x, y, z);
     VkMemoryBarrier after = {
         TYPE(MEMORY_BARRIER), .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
@@ -178,19 +174,45 @@ static void dispatch(VkPipeline pipe, const uint32_t *args, uint32_t src, uint32
     VK(vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ull));
 }
 
-enum Shape { NORMAL, EXACT, EXTRA_GROUP, SHORT_SRC, SHORT_DST, BAD_Y, BAD_Z };
+static void dispatch(VkPipeline pipe, const uint32_t *args, uint32_t src, uint32_t dst,
+                     uint32_t bases, uint32_t x, uint32_t y, uint32_t z) {
+    VkDescriptorBufferInfo buffers[] = {
+        {flags.buffer, 0, src * sizeof(uint32_t)}, {result.buffer, 0, dst * sizeof(uint32_t)},
+        {offsets.buffer, 0, bases * sizeof(uint32_t)}
+    };
+    VkWriteDescriptorSet writes[COUNT(buffers)];
+    for (unsigned i = 0; i < COUNT(writes); ++i) {
+        writes[i] = (VkWriteDescriptorSet){
+            TYPE(WRITE_DESCRIPTOR_SET), .dstSet = descriptor, .dstBinding = i, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffers[i]
+        };
+    }
+    vkUpdateDescriptorSets(device, COUNT(writes), writes, 0, NULL);
+    submit(pipe, args, x, y, z);
+}
 
-static void check(const char *file, VkPipeline pipe, bool packed, uint32_t n,
+enum Shape { NORMAL, EXACT, EXTRA_GROUP, SHORT_SRC, SHORT_DST, BAD_Y, BAD_Z,
+             SHORT_BASE, BAD_START, WRAP_BASE, OVERLAP, WRONG_TOTAL };
+enum Mode { MAP, MASK, REDUCE, SCAN, COMPACT, PROJECT };
+
+static void check(const char *file, VkPipeline pipe, enum Mode mode, uint32_t n,
                   uint32_t required, uint32_t excluded, enum Shape shape) {
-    uint32_t input[CAP], expected[CAP];
-    uint32_t args[] = {n, required, excluded};
-    uint32_t words = packed ? (n + 31) / 32 : n;
+    uint32_t input[CAP], expected[CAP], prefix[CAP];
+    uint32_t base = required & 1u ? 0xfffffff3u : 17u;
+    uint32_t stride = excluded & 2u ? 37u : 16u;
+    uint32_t args[] = {n, required, excluded, base, stride};
+    bool compact = mode == COMPACT || mode == PROJECT;
+    uint32_t blocks = (n + 63) / 64;
+    uint32_t words = mode == MASK ? (n + 31) / 32 : mode == REDUCE ? blocks :
+                     mode == SCAN ? n + blocks : n;
+    uint32_t bases = shape == SHORT_BASE ? blocks : blocks + 1;
     uint32_t src = shape == EXACT ? n : shape == SHORT_SRC ? n - 1 : CAP;
     uint32_t dst = shape == EXACT ? words : shape == SHORT_DST ? words - 1 : CAP;
     // Dispatch one workgroup even for zero count to exercise the shader guard.
-    uint32_t groups = n ? (n + 63) / 64 : 1;
+    uint32_t groups = n ? blocks : 1;
     bool valid = src >= n && dst >= words && shape != BAD_Y && shape != BAD_Z;
-    require(n <= CAP && src && dst && src <= CAP && dst <= CAP, "Invalid test range");
+    if (compact && (blocks > 64 || shape >= SHORT_BASE)) valid = false;
+    require(words <= CAP && n <= CAP && src && dst && src <= CAP && dst <= CAP, "Invalid test range");
     uint32_t state = 0x72652ab1u ^ (n << 8) ^ required ^ excluded;
     for (unsigned i = 0; i < CAP; ++i) {
         state ^= state << 13;
@@ -198,17 +220,40 @@ static void check(const char *file, VkPipeline pipe, bool packed, uint32_t n,
         state ^= state << 5;
         input[i] = flags.mapped[i] = state;
         result.mapped[i] = 0xcc3369a5u ^ i;
-        expected[i] = valid && i < words ? 0 : result.mapped[i];
+        prefix[i] = 0;
+        expected[i] = valid && !compact && i < words ? 0 : result.mapped[i];
     }
-    if (valid) {
-        for (unsigned i = 0; i < n; ++i) {
-            uint32_t bit = (input[i] & required) == required && !(input[i] & excluded);
-            if (packed) expected[i / 32] |= bit << (i % 32);
-            else expected[i] = bit;
+    uint32_t kept = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        uint32_t bit = (input[i] & required) == required && !(input[i] & excluded);
+        if (valid) {
+            switch (mode) {
+            case MAP: expected[i] = bit; break;
+            case MASK: expected[i / 32] |= bit << (i % 32); break;
+            case REDUCE: expected[i / 64] += bit; break;
+            case SCAN:
+                // The identity kernel receives random words, including wraparound.
+                expected[i] = expected[n + i / 64];
+                expected[n + i / 64] += input[i];
+                break;
+            case COMPACT:
+            case PROJECT:
+                if (bit) expected[kept] = mode == COMPACT ? i : base + i * stride;
+                break;
+            }
         }
+        kept += bit;
+        prefix[1 + i / 64] = kept;
     }
-    dispatch(pipe, args, src, dst, groups + (shape == EXTRA_GROUP), 1 + (shape == BAD_Y), 1 + (shape == BAD_Z));
+    if (shape == BAD_START) prefix[0] = 1;
+    if (shape == WRAP_BASE) prefix[blocks] = UINT32_MAX;
+    if (shape == OVERLAP) prefix[2] = 0;
+    if (shape == WRONG_TOTAL) prefix[1] = 1;
+    memcpy(offsets.mapped, prefix, BYTES);
+    dispatch(pipe, args, src, dst, bases, groups + (shape == EXTRA_GROUP),
+             1 + (shape == BAD_Y), 1 + (shape == BAD_Z));
     require(!memcmp(input, flags.mapped, BYTES), "Shader modified its input");
+    require(!memcmp(prefix, offsets.mapped, BYTES), "Shader modified its bases");
     for (unsigned i = 0; i < CAP; ++i) {
         if (result.mapped[i] == expected[i]) continue;
         fprintf(stderr, "%s n=%u shape=%d required=%08x excluded=%08x word %u expected=%08x got=%08x\n",
@@ -217,25 +262,117 @@ static void check(const char *file, VkPipeline pipe, bool packed, uint32_t n,
     }
 }
 
-static void run(const char *file, bool packed) {
+static void run(const char *file, enum Mode mode) {
     VkPipeline pipe = pipeline(file);
-    const uint32_t counts[] = {1, 31, 32, 33, 63, 64, 65, 2047, 2048, 2049};
+    const uint32_t counts[] = {1, 31, 32, 33, 63, 64, 65, 2047, 2048, 2049, 4095, 4096, 4097};
     const uint32_t filters[][2] = {
         {0, 0}, {0x11, 0x40}, {1, 1}, {0, 0x80000000u}, {0x80000000u, 0x20}, {7, 0x18}, {1, 0}
     };
     const enum Shape shapes[] = {EXACT, EXTRA_GROUP, SHORT_SRC, SHORT_DST, BAD_Y, BAD_Z};
     for (size_t j = 0; j < COUNT(counts); ++j)
         for (size_t k = 0; k < COUNT(filters); ++k)
-            check(file, pipe, packed, counts[j], filters[k][0], filters[k][1], NORMAL);
-    check(file, pipe, packed, 0, 0, 0, NORMAL);
+            check(file, pipe, mode, counts[j], filters[k][0], filters[k][1], NORMAL);
+    check(file, pipe, mode, 0, 0, 0, NORMAL);
     for (size_t j = 0; j < COUNT(shapes); ++j)
-        check(file, pipe, packed, 65, 1, 2, shapes[j]);
+        check(file, pipe, mode, 65, 1, 2, shapes[j]);
+    size_t cases = COUNT(counts) * COUNT(filters) + 1 + COUNT(shapes);
+    if (mode == COMPACT || mode == PROJECT) {
+        check(file, pipe, mode, 129, 1, 2, SHORT_BASE);
+        check(file, pipe, mode, 129, 1, 2, BAD_START);
+        check(file, pipe, mode, 129, 1, 2, WRAP_BASE);
+        check(file, pipe, mode, 256, 1, 2, OVERLAP);
+        check(file, pipe, mode, 64, 0, 0, WRONG_TOTAL);
+        cases += 5;
+    }
     printf("%s PASS %zu dispatches, input and guard tails unchanged\n",
-           file, COUNT(counts) * COUNT(filters) + 1 + COUNT(shapes));
+           file, cases);
     vkDestroyPipeline(device, pipe, NULL);
 }
 
-int main(void) {
+// One AK phase-3 non-cluster job. The two paths share only immutable inputs
+// (CPU LOD choices and command template). No CPU counts or prefix sums.
+static void compare_visibility(const char *path, bool use_subgroups) {
+    enum { HEADER = 16, JOBS = 6400, FIRST = 1, CMD = JOBS + 40,
+           CHOICES = CMD + 8, MAX_DRAW = 2048, LIST = CHOICES + MAX_DRAW,
+           OBJECTS = LIST + MAX_DRAW + 16, WORDS = HEADER + OBJECTS + MAX_DRAW * 16 };
+    Storage scene = storage(WORDS * sizeof(uint32_t));
+    VkDescriptorBufferInfo info = {scene.buffer, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet write = {
+        TYPE(WRITE_DESCRIPTOR_SET), .dstSet = descriptor, .dstBinding = 4, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &info
+    };
+    vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
+    VkPipeline ak = pipeline(path);
+    VkPipeline reduce = pipeline(use_subgroups ? "subgroup-reduce.spv" : "reduce.spv");
+    VkPipeline scan = pipeline(use_subgroups ? "subgroup-scan.spv" : "scan.spv");
+    VkPipeline scatter = pipeline(use_subgroups ? "subgroup-compact-map.spv" : "compact-map.spv");
+    const uint32_t counts[] = {1, 2, 31, 32, 33, 63, 64, 65, 127, 129, 2047, MAX_DRAW};
+    const uint32_t work[] = {3, FIRST, 1920, 1080, 0};
+    const uint32_t guard = 0xdec0de01u;
+    uint32_t *packet = scene.mapped + HEADER;
+    memset(scene.mapped, 0, WORDS * sizeof(uint32_t));
+    scene.mapped[1] = HEADER;
+    packet[4] = packet[5] = 0x3f800000u;
+    packet[3114] = JOBS;
+    uint32_t choices[MAX_DRAW];
+    unsigned cases = 0;
+    for (size_t j = 0; j < COUNT(counts); ++j) {
+        uint32_t n = counts[j], groups = (n + 63u) / 64u;
+        for (uint32_t pattern = 0; pattern < 4; ++pattern) {
+            uint32_t lod = (pattern + n) % 3u;
+            for (uint32_t i = 0; i < n; ++i) {
+                uint32_t h = (i + n) * 2654435761u;
+                choices[i] = pattern == 0 ? lod : pattern == 1 ? 4u :
+                             pattern == 2 ? h >> 29 : (i % 32u == 31u || i + 1 == n ? lod : 3u);
+            }
+            // Required=lod, excluded=~lod selects exactly the chosen level.
+            uint32_t args[] = {n, lod, ~lod, OBJECTS, 16};
+            uint32_t scan_args[] = {groups, 0, 0, 0, 0};
+            memcpy(flags.mapped, choices, n * sizeof(uint32_t));
+            dispatch(reduce, args, n, groups, 1, groups, 1, 1);
+            memcpy(flags.mapped, result.mapped, groups * sizeof(uint32_t));
+            dispatch(scan, scan_args, groups, groups + 1, 1, 1, 1, 1);
+            memcpy(offsets.mapped, result.mapped, (groups + 1) * sizeof(uint32_t));
+            uint32_t kept = offsets.mapped[groups];
+            require(kept <= n, "DLM draw count exceeds input");
+            memcpy(flags.mapped, choices, n * sizeof(uint32_t));
+            for (unsigned i = 0; i <= n; ++i) result.mapped[i] = guard;
+            dispatch(scatter, args, n, n, groups + 1, groups, 1, 1);
+            uint32_t command[] = {3u * (n + 1), kept, 7u + lod, (uint32_t)-13, 97u + pattern};
+            for (uint32_t planes = 0; planes < 2; ++planes) {
+                uint32_t job[] = {OBJECTS, n, CHOICES, CMD, LIST, command[4], command[2],
+                                  command[0], command[3], lod, 0, planes};
+                memcpy(packet + JOBS + FIRST * 20, job, sizeof(job));
+                memset(packet + CMD, 0xff, sizeof(command));
+                if (!planes) memcpy(packet + CHOICES, choices, n * sizeof(uint32_t));
+                else {
+                    memset(packet + CHOICES, 0, ((n + 31u) / 32u) * sizeof(uint32_t));
+                    for (unsigned i = 0; i < n; ++i)
+                        if (choices[i] == lod) packet[CHOICES + i / 32u] |= 1u << (i % 32u);
+                }
+                for (unsigned i = 0; i <= n; ++i) packet[LIST + i] = guard;
+                submit(ak, work, 1, 1, 1);
+                if (memcmp(packet + CMD, command, sizeof(command)) ||
+                    memcmp(packet + LIST, result.mapped, (n + 1) * sizeof(uint32_t))) {
+                    fprintf(stderr, "AK draw mismatch n=%u pattern=%u planes=%u subgroup=%d\n",
+                            n, pattern, planes, use_subgroups);
+                    exit(1);
+                }
+                ++cases;
+            }
+        }
+    }
+    printf("AK emitDraw %s PASS %u commands, ordered offsets and guard tails\n",
+           use_subgroups ? "subgroup" : "shared", cases);
+    vkDestroyPipeline(device, scatter, NULL);
+    vkDestroyPipeline(device, scan, NULL);
+    vkDestroyPipeline(device, reduce, NULL);
+    vkDestroyPipeline(device, ak, NULL);
+    release(scene);
+}
+
+int main(int argc, char **argv) {
+    require(argc <= 2, "usage: test_batch_vulkan [ak_visibility.spv]");
     VkApplicationInfo app = {
         TYPE(APPLICATION_INFO), .pApplicationName = "DLM batch oracle", .apiVersion = VK_API_VERSION_1_1
     };
@@ -274,12 +411,13 @@ int main(void) {
     VK(vkAllocateCommandBuffers(device, &ca, &cmd));
     VkFenceCreateInfo fi = {TYPE(FENCE_CREATE_INFO)};
     VK(vkCreateFence(device, &fi, NULL, &fence));
-    flags = storage();
-    result = storage();
-    VkDescriptorSetLayoutBinding bindings[2];
+    flags = storage(BYTES);
+    result = storage(BYTES);
+    offsets = storage(BYTES);
+    VkDescriptorSetLayoutBinding bindings[4];
     for (unsigned i = 0; i < COUNT(bindings); ++i) {
         bindings[i] = (VkDescriptorSetLayoutBinding){
-            .binding = i, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .binding = i == 3 ? 4 : i, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT
         };
     }
@@ -288,7 +426,7 @@ int main(void) {
     };
     VkDescriptorSetLayout set;
     VK(vkCreateDescriptorSetLayout(device, &ls, NULL, &set));
-    VkDescriptorPoolSize size = {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 2};
+    VkDescriptorPoolSize size = {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = COUNT(bindings)};
     VkDescriptorPoolCreateInfo dp = {
         TYPE(DESCRIPTOR_POOL_CREATE_INFO), .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &size
     };
@@ -299,16 +437,32 @@ int main(void) {
         .descriptorSetCount = 1, .pSetLayouts = &set
     };
     VK(vkAllocateDescriptorSets(device, &da, &descriptor));
-    VkPushConstantRange range = {.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .size = 3 * sizeof(uint32_t)};
+    VkPushConstantRange range = {.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .size = 5 * sizeof(uint32_t)};
     VkPipelineLayoutCreateInfo pl = {
         TYPE(PIPELINE_LAYOUT_CREATE_INFO), .setLayoutCount = 1, .pSetLayouts = &set,
         .pushConstantRangeCount = 1, .pPushConstantRanges = &range
     };
     VK(vkCreatePipelineLayout(device, &pl, NULL, &layout));
-    run("map.spv", false);
-    run("mask.spv", true);
-    if (supported) run("subgroup.spv", true);
+    run("map.spv", MAP);
+    run("mask.spv", MASK);
+    if (supported) run("subgroup.spv", MASK);
     else puts("subgroup.spv skipped, compute basic and ballot required");
+    run("reduce.spv", REDUCE);
+    run("scan.spv", SCAN);
+    run("compact.spv", COMPACT);
+    run("compact-map.spv", PROJECT);
+    if (argc == 2) compare_visibility(argv[1], false);
+    needed = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+    if ((subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+        (subgroup.supportedOperations & needed) == needed) {
+        run("subgroup-reduce.spv", REDUCE);
+        if (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) {
+            run("subgroup-scan.spv", SCAN);
+            run("subgroup-compact.spv", COMPACT);
+            run("subgroup-compact-map.spv", PROJECT);
+            if (argc == 2) compare_visibility(argv[1], true);
+        } else puts("subgroup scan and compact skipped, shuffle required");
+    } else puts("subgroup collectives skipped, compute basic and arithmetic required");
     vkDestroyPipelineLayout(device, layout, NULL);
     vkDestroyDescriptorPool(device, dpool, NULL);
     vkDestroyDescriptorSetLayout(device, set, NULL);
@@ -316,6 +470,7 @@ int main(void) {
     vkDestroyCommandPool(device, pool, NULL);
     release(flags);
     release(result);
+    release(offsets);
     vkDestroyDevice(device, NULL);
     vkDestroyInstance(instance, NULL);
     return 0;

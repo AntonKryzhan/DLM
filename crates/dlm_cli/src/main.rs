@@ -434,6 +434,7 @@ fn run_build(args: &[String]) {
     let mut policy = CheckPolicy::research();
     let mut kernel = None;
     let mut gpu_mode = None;
+    let mut scatter = None;
     let mut native_flags = false;
     let mut native_options = dlm_core::native::build::Options::default();
     let mut native_optimization = false;
@@ -481,9 +482,13 @@ fn run_build(args: &[String]) {
                     native_options.flags.push("-Werror=coverage-mismatch".into());
                 }
             }
-            "--spirv-kernel" | "--spirv-mode" => {
+            "--spirv-kernel" | "--spirv-mode" | "--spirv-scatter" => {
                 let flag = &args[i];
-                let slot = if flag == "--spirv-kernel" { &mut kernel } else { &mut gpu_mode };
+                let slot = match flag.as_str() {
+                    "--spirv-kernel" => &mut kernel,
+                    "--spirv-mode" => &mut gpu_mode,
+                    _ => &mut scatter,
+                };
                 i += 1;
                 let Some(value) = args.get(i).filter(|v| !v.is_empty() && !v.starts_with('-')) else {
                     eprintln!("error: {flag} expects a value"); process::exit(2);
@@ -556,12 +561,14 @@ fn run_build(args: &[String]) {
         let Some(file) = output else {
             eprintln!("error: --spirv-kernel requires -o <file.spv>"); process::exit(2);
         };
-        if let Err(error) = spirv::build(&ir.native, name, gpu_mode.unwrap_or("map"), &file) {
+        if let Err(error) = spirv::build(&ir.native, name, gpu_mode.unwrap_or("map"), scatter, &file) {
             eprintln!("SPIR-V build failed for {name}: {error}"); process::exit(1);
         }
         return;
     } else if gpu_mode.is_some() {
         eprintln!("error: --spirv-mode requires --spirv-kernel"); process::exit(2);
+    } else if scatter.is_some() {
+        eprintln!("error: --spirv-scatter requires --spirv-kernel"); process::exit(2);
     }
     if !ir.native.is_empty() {
         if native_optimization && c_only {
@@ -814,7 +821,11 @@ fn print_usage_and_exit(code: i32) -> ! {
     eprintln!("options:");
     eprintln!("  --lib <dir>   search <dir> for imported modules (repeatable; also DLM_PATH)");
     eprintln!("  --opt-report  report native loop SIMD decisions on stderr (also with --c-only)");
-    eprintln!("  --spirv-kernel <fn> --spirv-mode map|mask|subgroup -o <file.spv>  compile a ThreadSafe U32 map via glslangValidator and spirv-val");
+    eprintln!("  --spirv-kernel <fn> --spirv-mode <mode> -o <file.spv>  compile ThreadSafe U32 via glslangValidator and spirv-val");
+    eprintln!("    map, mask, subgroup, [subgroup-]reduce, [subgroup-]scan, [subgroup-]compact");
+    eprintln!("    reduce sums 64 lanes per group. scan writes exclusive offsets then group totals (U32 wrapping)");
+    eprintln!("    compact emits selected indices for up to 4096 items, using group offsets plus sentinel at the binding after output");
+    eprintln!("    --spirv-scatter <fn>  compact selected indices through fn(USize,U32...)->U32, scalar arguments follow kernel constants");
     process::exit(code);
 }
 

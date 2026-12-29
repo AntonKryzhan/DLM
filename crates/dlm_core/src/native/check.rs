@@ -256,6 +256,16 @@ pub(super) fn sync_readable(t: &Ty, records: &[Record]) -> bool {
     visit(t, records, &mut BTreeSet::new())
 }
 
+pub(super) fn parallel_bounds(name: &str) -> [Ty; 3] {
+    let index = Ty::Scalar(Scalar::USize);
+    let buffer = |s| Ty::Ref(Box::new(Ty::Buffer(Box::new(Ty::Scalar(s)))), false);
+    match name {
+        "parallel_for_dag" => [buffer(Scalar::USize), buffer(Scalar::USize), index],
+        "parallel_scatter_into" => [buffer(Scalar::U32), index.clone(), index],
+        _ => [index.clone(), index.clone(), index],
+    }
+}
+
 pub(super) fn parallel_callback(f: &Function, records: &[Record]) -> bool {
     f.body.is_some()
         && !f.async_
@@ -1600,6 +1610,7 @@ impl<'a> Check<'a> {
             ));
         }
         for (a, t) in args.iter_mut().zip(params) {
+            let before = env.pending.len();
             self.expect(a, t, env)?;
             if !matches!(t, Ty::Ref(..) | Ty::Slice(_, false) | Ty::BorrowedPtr(_)) {
                 self.move_value(a, env)?;
@@ -1617,6 +1628,13 @@ impl<'a> Check<'a> {
                     if let Ty::Ref(_, m) = t {
                         q.mutable = *m;
                     }
+                }
+                // A named &mut may first have been passed as a shared
+                // reborrow. Checking the name as a read missed the write.
+                if matches!(t, Ty::Ref(_, true)) && env.pending[count..].iter()
+                    .any(|a| env.pending[..before].iter().any(|b| conflict(a, b)))
+                {
+                    return Err(error(l, "overlapping argument borrows"));
                 }
             }
         }
@@ -1788,7 +1806,7 @@ impl<'a> Check<'a> {
                 if self.async_ {return Err(error(l,"use await inside async fn instead of block_on"));}
                 self.move_value(&args[0],env)?;self.effect.alloc=true;self.effect.blocking=true;self.effect.fail=true;Ok(*t)
             }
-            "parallel_for" | "parallel_map" | "parallel_map_into" => {
+            "parallel_for" | "parallel_for_dag" | "parallel_map" | "parallel_map_into" | "parallel_scatter_into" => {
                 if args.len() < 5 || !types.is_empty() {
                     return Err(error(l, "parallel loop expects &Executor, start, end, grain, a ThreadSafe function and captures"));
                 }
@@ -1796,20 +1814,24 @@ impl<'a> Check<'a> {
                     return Err(error(l, "parallel loop requires a function declaration"));
                 };
                 let f = self.function(name).ok_or_else(|| error(l, "unknown parallel callback"))?;
-                if !parallel_callback(f, self.records) || (n == "parallel_for" && f.ret != Ty::Unit) {
+                if !parallel_callback(f, self.records) || (matches!(n, "parallel_for" | "parallel_for_dag") && f.ret != Ty::Unit) {
                     return Err(error(l, "parallel callback must be a checked ThreadSafe function taking USize and copyable data or shared Sync references; parallel_for requires Unit"));
                 }
                 let into = n == "parallel_map_into";
                 if into && affine(&f.ret, self.records) {
                     return Err(error(l, "parallel_map_into requires a copyable callback result"));
                 }
-                let index = Ty::Scalar(Scalar::USize);
                 let before = env.pending.len();
+                let [first, end, grain] = parallel_bounds(n);
                 self.args(&mut args[..4], &[Ty::Ref(Box::new(Ty::Executor), false),
-                    index.clone(), index.clone(), index], env, l)?;
+                    first, end, grain], env, l)?;
                 args[4].ty = Some(Ty::Unit);
                 let mut params = Vec::with_capacity(f.params.len());
-                if into {
+                if n == "parallel_scatter_into" {
+                    let (scalar, _) = f.ret.simd_storage()
+                        .ok_or_else(|| error(l, "parallel_scatter_into requires a SIMD callback result"))?;
+                    params.push(Ty::Ref(Box::new(Ty::Buffer(Box::new(Ty::Scalar(scalar)))), true));
+                } else if into {
                     params.push(Ty::Ref(Box::new(Ty::Buffer(Box::new(f.ret.clone()))), true));
                 }
                 params.extend(f.params.iter().skip(1).map(|(_, t)| t.clone()));
@@ -3198,7 +3220,7 @@ impl<'a> Check<'a> {
 pub(super) fn contextual_builtin(n: &str) -> bool {
     (SimdOp::parse(n).is_some() && !matches!(n, "simd_splat" | "simd_add" | "simd_mul" | "simd_eq"
         | "simd_load" | "simd_load_aligned" | "simd_store" | "simd_store_aligned")) || matches!(n,
-        "abi_fingerprint" | "cast_exact" | "buffer_reserve" | "parallel_for" | "parallel_map" | "parallel_map_into" | "log2" | "atan2" | "fmod" | "ldexp"
+        "abi_fingerprint" | "cast_exact" | "buffer_reserve" | "parallel_for" | "parallel_for_dag" | "parallel_map" | "parallel_map_into" | "parallel_scatter_into" | "log2" | "atan2" | "fmod" | "ldexp"
         | "mutex" | "rwlock" | "mutex_clone" | "rwlock_clone" | "mutex_with" | "rw_read" | "rw_write"
         | "lock_poisoned" | "lock_clear_poison" | "sleep" | "yield_now" | "select" | "block_on"
         | "spawn_child" | "spawn_blocking" | "send_async" | "receive_async" | "receive_async_or" | "executor" | "spawn"

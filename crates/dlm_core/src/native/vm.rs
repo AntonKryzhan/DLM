@@ -571,16 +571,30 @@ impl<'a> Vm<'a> {
                     let Value::Ref(pool) = self.expr(&args[0], env)? else { unreachable!() };
                     let Value::Executor(pool) = pool.borrow().clone() else { return Err("closed executor".into()) };
                     let mut bounds = [0; 3];
-                    for (dst, arg) in bounds.iter_mut().zip(&args[1..4]) {
+                    let scatter = n == "parallel_scatter_into";
+                    let offsets = if scatter || n == "parallel_for_dag" {
+                        Some(self.expr(&args[1], env)?)
+                    } else {
+                        None
+                    };
+                    let edges = if n == "parallel_for_dag" { Some(self.expr(&args[2], env)?) } else { None };
+                    let skip = usize::from(offsets.is_some()) + usize::from(edges.is_some());
+                    for (dst, arg) in bounds.iter_mut().zip(&args[1..4]).skip(skip) {
                         *dst = usize::try_from(self.expr(arg, env)?.unsigned()?)
                             .map_err(|_| "parallel range exceeds host address width")?;
                     }
                     let Op::Name(name) = &args[4].op else { unreachable!() };
-                    let into = n == "parallel_map_into";
+                    let into = n == "parallel_map_into" || scatter;
                     let destination = if into { Some(self.expr(&args[5], env)?) } else { None };
                     let mut captures = Vec::new();
                     for arg in &args[5 + usize::from(into)..] { captures.push(self.expr(arg, env)?); }
-                    return super::concurrent::parallel(self, &pool, name, bounds, captures, n == "parallel_map", destination);
+                    use super::concurrent::{parallel, parallel_dag, ParallelLayout};
+                    let layout = match (offsets, edges) {
+                        (Some(rows), Some(edges)) => return parallel_dag(self, &pool, name, [rows, edges], bounds[2], captures),
+                        (Some(rows), None) => ParallelLayout::Scatter(rows),
+                        _ => ParallelLayout::Linear,
+                    };
+                    return parallel(self, &pool, name, bounds, captures, n == "parallel_map", destination, layout);
                 }
                 if target == Target::Blocking {
                     let Op::Name(name)=&args[0].op else{unreachable!()};let mut values=Vec::new();for arg in &args[1..]{values.push(super::concurrent::Wire::take(self.expr(arg,env)?)?);}

@@ -57,7 +57,7 @@ impl Symbols {
             "fn_ptr" => Target::FnPtr,
             "call_trusted" => Target::Trusted,
             "mutex_with" | "rw_read" | "rw_write" => Target::Lock,
-            "parallel_for" | "parallel_map" | "parallel_map_into" => Target::Parallel,
+            "parallel_for" | "parallel_for_dag" | "parallel_map" | "parallel_map_into" | "parallel_scatter_into" => Target::Parallel,
             "spawn_blocking" => Target::Blocking,
             "spawn" if matches!(args.get(1).and_then(|a| a.ty.as_ref()), Some(Ty::Future(_))) => {
                 Target::SpawnFuture

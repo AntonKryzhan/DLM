@@ -1,5 +1,5 @@
-// Typed single-writer compute kernels. All buffer accesses use the invocation's own index.
-use dlm_core::native::{Expr, Mir, Op, Scalar, Stmt, Ty};
+// Typed single-writer compute kernels. DLM buffer reads use the invocation's own index.
+use dlm_core::native::{Expr, Function, Mir, Op, Scalar, Stmt, Ty};
 use std::{collections::BTreeMap, fmt::Write, fs, path::Path, process::Command};
 
 const U32: Ty = Ty::Scalar(Scalar::U32);
@@ -116,23 +116,32 @@ impl Scope {
     }
 }
 
-fn shader(m: &Mir, name: &str, mode: &str) -> Result<String, String> {
+fn function<'a>(m: &'a Mir, name: &str) -> Result<&'a Function, String> {
     let f = m
         .unit
         .functions
         .iter()
         .find(|f| f.name == name)
         .ok_or_else(|| format!("unknown native kernel {name}"))?;
-    if !matches!(mode, "map" | "mask" | "subgroup") {
-        return Err("expected map, mask or subgroup".into());
-    }
     if f.unsafe_
         || f.async_
         || !f.guarantees.contains("ThreadSafe")
         || f.ret != U32
         || !matches!(f.params.first(),Some((_,t)) if *t==INDEX)
     {
-        return Err("expected a safe synchronous ThreadSafe function (USize, &Buffer<U32>..., U32...) -> U32".into());
+        return Err(format!("{name}: expected a safe synchronous ThreadSafe function (USize, &Buffer<U32>..., U32...) -> U32"));
+    }
+    Ok(f)
+}
+
+fn shader(m: &Mir, name: &str, mode: &str, scatter: Option<&str>) -> Result<String, String> {
+    let f = function(m, name)?;
+    let collective = mode.strip_prefix("subgroup-").unwrap_or(mode);
+    let parallel = collective != mode;
+    if !matches!(collective, "scan" | "reduce" | "compact")
+        && !matches!(mode, "map" | "mask" | "subgroup")
+    {
+        return Err("expected map, mask, subgroup, [subgroup-]reduce, [subgroup-]scan or [subgroup-]compact".into());
     }
     let mut env = Scope {
         index: f.params[0].0.clone(),
@@ -142,11 +151,17 @@ fn shader(m: &Mir, name: &str, mode: &str) -> Result<String, String> {
     let mut s = String::from("#version 450\n");
     if mode == "subgroup" {
         s.push_str("#extension GL_KHR_shader_subgroup_basic : require\n#extension GL_KHR_shader_subgroup_ballot : require\n");
+    } else if parallel {
+        s.push_str("#extension GL_KHR_shader_subgroup_basic : require\n#extension GL_KHR_shader_subgroup_arithmetic : require\n");
+        if collective != "reduce" {
+            s.push_str("#extension GL_KHR_shader_subgroup_shuffle : require\n");
+        }
+        s.push_str("#define DLM_SUBGROUP\n");
     }
     s.push_str("layout(local_size_x=64) in;\n");
     let mut push = String::from("layout(push_constant,std430) uniform Args{uint count;");
-    // Each invocation owns a single output. Reject multidimensional dispatches,
-    // overflowing group indices and short descriptors before any lane writes.
+    // Reject multidimensional dispatches, overflowing group indices and
+    // short descriptors before any lane writes.
     let mut valid = String::from(
         "gl_NumWorkGroups.y==1u && gl_NumWorkGroups.z==1u && gl_WorkGroupID.x<0x4000000u",
     );
@@ -171,15 +186,63 @@ fn shader(m: &Mir, name: &str, mode: &str) -> Result<String, String> {
         }
     }
     let binding = env.buffers.len();
-    if binding > 3 || env.vars.len() > 31 {
+    let mut constants = env.vars.len();
+    let mut projection = String::new();
+    if let Some(target) = scatter {
+        if collective != "compact" {
+            return Err("--spirv-scatter requires compact or subgroup-compact".into());
+        }
+        let project = function(m, target)?;
+        let mut scope = Scope {
+            index: project.params[0].0.clone(),
+            buffers: BTreeMap::new(),
+            vars: BTreeMap::new(),
+        };
+        for (arg, t) in &project.params[1..] {
+            if *t != U32 {
+                return Err(format!("{target}: scatter captures must be U32 scalars"));
+            }
+            write!(push, "uint p{constants};").unwrap();
+            scope.vars.insert(arg.clone(), format!("pc.p{constants}"));
+            constants += 1;
+        }
+        projection.push_str("uint project(uint idx){\n");
+        scope.block(
+            project.body.as_deref().ok_or("scatter needs a body")?,
+            &mut projection,
+        )?;
+        projection.push_str("}\n");
+    } else if collective == "compact" {
+        projection.push_str("#define project(i) (i)\n");
+    }
+    if binding > 3 || constants > 31 {
         return Err("at most 3 input buffers and 31 push parameters".into());
     }
     writeln!(s,"{push}}} pc;\nlayout(set=0,binding={binding},std430) writeonly buffer Out{{uint v[];}} dst;").unwrap();
+    if collective == "compact" {
+        if binding > 2 {
+            return Err(
+                "compact needs one extra binding for offsets; at most 2 input buffers".into(),
+            );
+        }
+        writeln!(
+            s,
+            "layout(set=0,binding={},std430) readonly buffer Bases{{uint v[];}} bases;",
+            binding + 1
+        )
+        .unwrap();
+    }
+    s.push_str(&projection);
     s.push_str("uint kernel(uint idx){\n");
     env.block(f.body.as_deref().ok_or("kernel needs a body")?, &mut s)?;
     writeln!(s, "}}\nbool valid(){{return {valid};}}").unwrap();
     if mode == "map" {
         s.push_str("void main(){uint i=gl_GlobalInvocationID.x;if(valid() && pc.count<=uint(dst.v.length()) && i<pc.count) dst.v[i]=kernel(i);}\n");
+        return Ok(s);
+    }
+    if matches!(collective, "reduce" | "scan" | "compact") {
+        writeln!(s, "#define DLM_{}", collective.to_ascii_uppercase()).unwrap();
+        s.push_str(COLLECTIVE);
         return Ok(s);
     }
     if mode == "subgroup" {
@@ -240,8 +303,128 @@ void main(){
     Ok(s)
 }
 
-pub fn build(m: &Mir, name: &str, mode: &str, file: &str) -> Result<(), String> {
-    let source = shader(m, name, mode)?;
+// Reduction and scan are unsigned modulo 2^32. A full group of 64 logical
+// lanes owns one segment, even on devices with a different subgroup width.
+// Partial hardware subgroups retain the shared-memory algorithm.
+const COLLECTIVE: &str = r#"
+shared uint work[64];
+#ifdef DLM_COMPACT
+shared uint blockCount;
+#endif
+
+uint position(){
+#ifdef DLM_SUBGROUP
+    if(gl_NumSubgroups*gl_SubgroupSize==64u)
+        return gl_SubgroupID*gl_SubgroupSize+gl_SubgroupInvocationID;
+#endif
+    return gl_LocalInvocationIndex;
+}
+
+uint combine(uint pos, uint value){
+    uint width=64u;
+    uint part=pos;
+    uint previous=0u;
+#ifdef DLM_SUBGROUP
+    if(gl_NumSubgroups*gl_SubgroupSize==64u){
+        width=gl_NumSubgroups;
+        part=gl_SubgroupID;
+        uint k=gl_SubgroupInvocationID;
+#ifdef DLM_REDUCE
+        uint subsum=subgroupAdd(value);
+        if(width==1u) return subsum;
+        if(k==0u) work[part]=subsum;
+#else
+        previous=subgroupInclusiveAdd(value);
+        if(width==1u) return previous;
+        if(k==gl_SubgroupSize-1u) work[part]=previous;
+#endif
+        barrier();
+        if(width<=gl_SubgroupSize){
+            uint subtotal=k<width ? work[k] : 0u;
+#ifdef DLM_REDUCE
+            return subgroupAdd(subtotal);
+#else
+            uint preceding=subgroupExclusiveAdd(subtotal);
+            return previous+subgroupShuffle(preceding,part);
+#endif
+        }
+    }else
+#endif
+    {
+        work[pos]=value;
+        barrier();
+    }
+#ifdef DLM_REDUCE
+    for(uint d=width/2u;d!=0u;d>>=1u){
+        if(pos<d) work[pos]+=work[pos+d];
+        barrier();
+    }
+    return work[0];
+#else
+    // Scan either one value per invocation or the small set of subtotals
+    // left when no single subgroup can process them all.
+    for(uint d=1u;d<width;d<<=1u){
+        uint delta=pos>=d && pos<width ? work[pos-d] : 0u;
+        barrier();
+        if(pos<width) work[pos]+=delta;
+        barrier();
+    }
+    if(width==64u) return work[pos];
+    return previous+(part==0u ? 0u : work[part-1u]);
+#endif
+}
+
+void main(){
+    uint g=gl_WorkGroupID.x;
+    uint first=g*64u;
+    if(!valid() || first>=pc.count) return;
+    uint groups=(pc.count-1u)/64u+1u;
+    uint cap=uint(dst.v.length());
+#ifdef DLM_COMPACT
+    if(groups>64u || uint(bases.v.length())<=groups || cap<pc.count) return;
+#elif defined(DLM_SCAN)
+    if(cap<pc.count || cap-pc.count<groups) return;
+#else
+    if(cap<groups) return;
+#endif
+    uint pos=position();
+    uint i=first+pos;
+    uint value=i<pc.count ? kernel(i) : 0u;
+#ifdef DLM_COMPACT
+    value=uint(value!=0u);
+    // All groups validate the entire prefix concurrently. An invalid pair
+    // contributes a high bit to the same scan, preventing conflicting stores
+    // even for non-adjacent groups and forged or overflowing offsets.
+    if(pos<groups){
+        uint a=bases.v[pos], b=bases.v[pos+1u];
+        if((pos==0u && a!=0u) || a>b || b>pc.count || b-a>min(64u,pc.count-pos*64u))
+            value|=128u;
+    }
+#endif
+    uint sum=combine(pos,value);
+#ifdef DLM_REDUCE
+    if(pos==0u) dst.v[g]=sum;
+#elif defined(DLM_SCAN)
+    if(i<pc.count) dst.v[i]=sum-value;
+    if(pos==63u) dst.v[pc.count+g]=sum;
+#else
+    if(pos==63u) blockCount=sum;
+    barrier();
+    uint start=bases.v[g];
+    if(blockCount<=64u && blockCount==bases.v[g+1u]-start && value==1u)
+        dst.v[start+(sum-1u)]=project(i);
+#endif
+}
+"#;
+
+pub fn build(
+    m: &Mir,
+    name: &str,
+    mode: &str,
+    scatter: Option<&str>,
+    file: &str,
+) -> Result<(), String> {
+    let source = shader(m, name, mode, scatter)?;
     let output = Path::new(file);
     if output.extension().and_then(|v| v.to_str()) != Some("spv") {
         return Err("output must end in .spv".into());
@@ -295,13 +478,55 @@ mod tests {
     fn flags_kernel_has_one_output_and_subgroup_fallback() {
         let m = checked(include_str!("../../../lib/std/batch.dlm"));
         for mode in ["map", "mask", "subgroup"] {
-            let s = shader(&m, "batch_match_flags", mode).unwrap();
+            let s = shader(&m, "batch_match_flags", mode, None).unwrap();
             assert_eq!(s.matches("writeonly buffer").count(), 1);
             assert!(s.contains("binding=1") && s.contains("uint count;uint p0;uint p1;"));
             assert!(s.contains("pc.count<=uint(src0.v.length())"));
             assert_eq!(s.contains("subgroupBallot"), mode == "subgroup");
             assert_eq!(s.contains("atomicOr"), mode != "map");
         }
+    }
+
+    #[test]
+    fn collective_bindings_and_capabilities() {
+        let m = checked(include_str!("../../../lib/std/batch.dlm"));
+        for op in ["reduce", "scan", "compact"] {
+            for prefix in ["", "subgroup-"] {
+                let mode = format!("{prefix}{op}");
+                let s = shader(&m, "batch_match_flags", &mode, None).unwrap();
+                assert!(s.contains(&format!("#define DLM_{}", op.to_ascii_uppercase())));
+                assert!(s.contains("binding=1,std430) writeonly buffer Out"));
+                assert_eq!(
+                    s.contains("binding=2,std430) readonly buffer Bases"),
+                    op == "compact"
+                );
+                assert_eq!(
+                    s.contains("GL_KHR_shader_subgroup_arithmetic"),
+                    !prefix.is_empty()
+                );
+                assert_eq!(
+                    s.contains("GL_KHR_shader_subgroup_shuffle"),
+                    !prefix.is_empty() && op != "reduce"
+                );
+            }
+        }
+        assert!(shader(&m, "batch_match_flags", "subgroup-map", None).is_err());
+    }
+
+    #[test]
+    fn fused_scatter_appends_scalar_captures_only() {
+        let m = checked(include_str!("../../../lib/std/batch.dlm"));
+        let emit = |mode, scatter| shader(&m, "batch_match_flags", mode, Some(scatter));
+        for mode in ["compact", "subgroup-compact"] {
+            let s = emit(mode, "batch_index_offset").unwrap();
+            assert!(s.contains("uint count;uint p0;uint p1;uint p2;uint p3;"));
+            assert!(s.contains("uint project(uint idx)"));
+            assert!(s.contains("pc.p2") && s.contains("pc.p3"));
+            assert_eq!(s.matches("layout(set=0,binding=").count(), 3);
+            assert!(emit(mode, "batch_read_u32").unwrap_err().contains("scalar"));
+            assert!(emit(mode, "absent").is_err());
+        }
+        assert!(emit("map", "batch_index_offset").is_err());
     }
 
     #[test]
@@ -318,9 +543,10 @@ native {
     fn sink(i:USize,a:&mut Buffer<U32>)->U32 guarantees(ThreadSafe){a[0]=0;return a[i];}
     fn unchecked(i:USize)->U32{return U32(i);}
     fn shifted(i:USize,a:&Buffer<U32>)->U32 guarantees(ThreadSafe){return a[i] << U32(i);}
+    fn triple(i:USize,a:&Buffer<U32>,b:&Buffer<U32>,c:&Buffer<U32>)->U32 guarantees(ThreadSafe){return a[i]&b[i]&c[i];}
 }"#,
         );
-        let src = shader(&m, "combine", "map").unwrap();
+        let src = shader(&m, "combine", "map", None).unwrap();
         assert!(src.contains("binding=2") && src.contains("src1.v[idx]") && src.contains("pc.p0"));
         for f in [
             "absent",
@@ -330,8 +556,11 @@ native {
             "unchecked",
             "shifted",
         ] {
-            assert!(shader(&m, f, "map").is_err(), "{f}");
+            assert!(shader(&m, f, "map", None).is_err(), "{f}");
         }
-        assert!(shader(&m, "combine", "bad-mode").is_err());
+        assert!(shader(&m, "combine", "bad-mode", None).is_err());
+        assert!(shader(&m, "triple", "map", None).is_ok());
+        assert!(shader(&m, "triple", "compact", None).is_err());
+        assert!(shader(&m, "combine", "compact", Some("unchecked")).is_err());
     }
 }

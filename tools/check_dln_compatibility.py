@@ -495,6 +495,25 @@ REVIEWED_GROUPED_SIMD_UPDATES = {
 }
 
 
+REVIEWED_BATCH_UPDATES = {
+    "crates/dlm_core/src/native/check.rs": (
+        REVIEWED_FRAME_SAFETY_UPDATES["crates/dlm_core/src/native/check.rs"][0],
+        "b8bfb9eadcbd2bce4a67f2a3ed940c9d1734022e14d52e8bbac89b1c4265ad67",
+        "Check reserve, map-into, DAG and scatter signatures and reject overlapping named reborrows.",
+    ),
+    "crates/dlm_core/src/native/emit.rs": (
+        REVIEWED_GROUPED_SIMD_UPDATES["crates/dlm_core/src/native/emit.rs"][0],
+        "4cb82deb3e83f65331cd379240131c7298b5f4817d53457aba30511f80be849b",
+        "Emit aligned reserve, SIMD packs and parallel helpers. Include the Vulkan stream only for dlm.gpu.v1.",
+    ),
+    "crates/dlm_core/src/native/vm.rs": (
+        REVIEWED_FRAME_SAFETY_UPDATES["crates/dlm_core/src/native/vm.rs"][0],
+        "b980b1a4b46be1d4bd1337c2cf076473598ad3c442f665f04904ba94c1d304ac",
+        "Evaluate reserve and capture checked output buffers and CSR edges for the VM parallel operations.",
+    ),
+}
+
+
 # The ordering is deliberate: historical reasons remain stable, including
 # entries whose successor is also explicitly reviewed.
 REVIEWED_UPDATE_GROUPS = (
@@ -516,6 +535,7 @@ REVIEWED_UPDATE_GROUPS = (
     (REVIEWED_VM_SLOT_UPDATES, None),
     (REVIEWED_FRAME_SAFETY_UPDATES, None),
     (REVIEWED_GROUPED_SIMD_UPDATES, None),
+    (REVIEWED_BATCH_UPDATES, None),
 )
 
 

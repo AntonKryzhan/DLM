@@ -313,3 +313,221 @@ int main(void) {
     assert!(Command::new(executable).status().unwrap().success());
     std::fs::remove_dir_all(d).unwrap();
 }
+
+fn run_parallel_host(c: String) {
+    let d = directory();
+    let source = d.join("host.c");
+    let executable = d.join(if cfg!(windows) { "host.exe" } else { "host" });
+    std::fs::write(&source, c).unwrap();
+    let output = Command::new(dlm_core::default_c_compiler())
+        .args(["-std=gnu11", "-O2"])
+        .arg(&source)
+        .args(["-pthread", "-lm", "-o"])
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let status = Command::new(executable).status().unwrap();
+    assert!(status.success(), "{status}");
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn parallel_dag_validates_before_dispatch_and_joins_each_frontier() {
+    let m = lower_program(&fixture(r#"
+fn visit(i:USize, total:&AtomicU64, mode:USize)->Unit guarantees(ThreadSafe) {
+    assert(mode == 0 || mode == 5 && i != 2);
+    let mut done:Bool=false;
+    while !done {
+        let old:U64=atomic_load(total, Acquire);
+        if i == 5 { assert(old == 0); }
+        if i == 4 { assert(old == 6 || old == 10); }
+        if i == 3 { assert(old == 6 || old == 11); }
+        if i == 2 { assert(old == 15); }
+        if i == 1 { assert(old == 18); }
+        if i == 0 { assert(old == 20); }
+        done=atomic_compare_exchange(total,old,old+cast<U64>(i)+U64(1),AcqRel,Acquire);
+    }
+}
+fn dag_visit(i:USize)->Unit guarantees(ThreadSafe) {}
+export fn graph(mode:USize, grain:USize)->U64 {
+    let pool:Executor=executor(4,3);
+    let total:AtomicU64=atomic<U64>(0);
+    let empty:Buffer<USize>=buffer<USize>(0);
+    let root:Buffer<USize>=buffer<USize>(1);
+    parallel_for_dag(&pool,&root,&empty,grain,visit,&total,mode);
+    parallel_for(&pool,0,1,1,dag_visit);
+    let mut rows:Buffer<USize>=buffer<USize>(7);
+    let mut edges:Buffer<USize>=buffer<USize>(6);
+    rows[2]=1; rows[3]=2; rows[4]=3; rows[5]=4; rows[6]=6;
+    edges[0]=0; edges[1]=1; edges[2]=2; edges[3]=2; edges[4]=4; edges[5]=3;
+    if mode == 1 { edges[0]=1; }
+    if mode == 2 { edges[0]=6; }
+    if mode == 3 { rows[3]=5; }
+    if mode == 4 { rows[6]=5; }
+    if mode == 6 { parallel_for_dag(&pool,&empty,&empty,grain,visit,&total,mode); }
+    parallel_for_dag(&pool,&rows,&edges,grain,visit,&total,mode);
+    return atomic_load(&total,SeqCst);
+}
+"#), CheckPolicy::default()).unwrap().native;
+    use native::vm::Value::U;
+    for deterministic in [false, true] {
+        let mut vm = native::vm::Vm::new(&m);
+        if deterministic {
+            vm = vm.with_deterministic_scheduler();
+        }
+        for grain in [1, 2, u64::MAX] {
+            assert!(matches!(vm.call("graph", vec![U(0), U(grain)]).unwrap(), U(21)));
+        }
+        for (mode, grain, reason) in [
+            (0, 0, "grain"),
+            (1, 1, "cycle"),
+            (2, 1, "successor"),
+            (3, 1, "offsets"),
+            (4, 1, "offsets"),
+            (5, 1, "callback failed"),
+            (6, 1, "offsets"),
+        ] {
+            let err = vm.call("graph", vec![U(mode), U(grain)]).unwrap_err();
+            assert!(err.contains(reason), "{err}");
+        }
+    }
+    let mut c = native::emit::emit(&m, false);
+    c.push_str(r#"
+int main(void) {
+    const char *why[] = {"grain", "cycle", "successor", "offsets", "offsets", "callback failed", "offsets"};
+    for (int i = 0; i < 7; ++i) {
+        if (graph(i, i != 0) || !dlm_native_last_error() || !strstr(dlm_native_last_error(), why[i])) return i+1;
+        dlm_native_clear_error();
+        if (graph(0,1)!=21 || graph(0,SIZE_MAX)!=21 || dlm_native_last_error() || dlm_native_live_allocations()) return 8;
+    }
+    return dlm_native_runtime_shutdown() ? 0 : 9;
+}
+"#);
+    run_parallel_host(c);
+}
+
+#[test]
+fn scatter_requires_disjoint_checked_prefixes_and_writes_only_active_lanes() {
+    let m = lower_program(&fixture(r#"
+fn fill(i:USize, mode:USize)->Simd<U32,8> guarantees(ThreadSafe) {
+    assert(mode == 0 || mode == 5 && i != 1);
+    let lanes:Simd<U32,8>=simd_iota();
+    return simd_wrapping_add(lanes,simd_splat(U32(i)*10));
+}
+export fn scatter(mode:USize, grain:USize)->U32 {
+    let pool:Executor=executor(4,3);
+    let mut rows:Buffer<U32>=buffer<U32>(5);
+    let mut ids:Buffer<U32>=buffer<U32>(20);
+    for i in 0..len(&ids) { ids[i]=99; }
+    rows[0]=2; rows[1]=5; rows[2]=5; rows[3]=13; rows[4]=14;
+    if mode == 1 { rows[2]=4; }
+    if mode == 2 { rows[3]=14; }
+    if mode == 3 { rows[4]=21; }
+    if mode == 4 { parallel_scatter_into(&pool,&rows,5,grain,fill,&mut ids,mode); }
+    parallel_scatter_into(&pool,&rows,0,grain,fill,&mut ids,mode);
+    parallel_scatter_into(&pool,&rows,4,grain,fill,&mut ids,mode);
+    assert(ids[0]==99 && ids[1]==99 && ids[2]==0 && ids[3]==1 && ids[4]==2);
+    for j in 5..13 { assert(ids[j]==U32(j)+15); }
+    assert(ids[13]==30 && ids[14]==99 && ids[19]==99);
+    return ids[13];
+}
+"#), CheckPolicy::default()).unwrap().native;
+    use native::vm::Value::U;
+    for deterministic in [false, true] {
+        let mut vm = native::vm::Vm::new(&m);
+        if deterministic {
+            vm = vm.with_deterministic_scheduler();
+        }
+        for grain in [1, 2, 100] {
+            assert!(matches!(vm.call("scatter", vec![U(0), U(grain)]).unwrap(), U(30)));
+        }
+        for (mode, reason) in [
+            (1, "invalid parallel_scatter_into offsets"),
+            (2, "invalid parallel_scatter_into offsets"),
+            (3, "destination too short"),
+            (4, "offsets too short"),
+            (5, "callback failed"),
+        ] {
+            let err = vm.call("scatter", vec![U(mode), U(1)]).unwrap_err();
+            assert!(err.contains(reason), "{err}");
+        }
+    }
+    let mut c = native::emit::emit(&m, false);
+    c.push_str(r#"
+static _Atomic unsigned hits[128];
+static void slow_first(void *raw, size_t i) {
+    size_t id = i - (SIZE_MAX - 128);
+    atomic_fetch_add(&hits[id], 1);
+    if (!id) {
+        /* With no stealing the owner of the first 64 items would block here. */
+        uint64_t start = dnc_now();
+        while (!atomic_load(&hits[1])) {
+            if (dnc_now() - start > 3000) dn_fail("no stealing");
+            dnc_pause(1);
+        }
+    }
+}
+int main(void) {
+    const char *why[] = {"grain", "invalid parallel_scatter_into offsets", "invalid parallel_scatter_into offsets",
+                         "destination too short", "offsets too short", "callback failed"};
+    for (int i = 0; i < 6; ++i) {
+        if (scatter(i, i != 0) || !dlm_native_last_error() || !strstr(dlm_native_last_error(), why[i])) return i+1;
+        dlm_native_clear_error();
+    }
+    if (scatter(0,1)!=30 || scatter(0,SIZE_MAX)!=30 || dlm_native_last_error() || dlm_native_live_allocations()) return 7;
+    dn_executor *executor = dn_executor_open(2, 2);
+    uint64_t before = dlm_native_allocations();
+    if (dn_parallel(executor->pool, SIZE_MAX - 128, SIZE_MAX, 1, slow_first, NULL) != 2) return 8;
+    if (dlm_native_allocations() != before || executor->pool->tasks != NULL) return 9;
+    for (int i = 0; i < 128; ++i) if (atomic_load(&hits[i]) != 1) return 10;
+    dn_executor_finalize(executor);
+    dn_deallocate(executor);
+    return dlm_native_runtime_shutdown() ? 0 : 11;
+}
+"#);
+    run_parallel_host(c);
+}
+
+#[test]
+fn scatter_does_not_expose_mutable_ranges_or_alias_the_prefix_buffer() {
+    let named = r#"
+fn pack(i:USize)->Simd<U32,8> guarantees(ThreadSafe) { return simd_iota(); }
+fn forward(pool:&Executor, rows:&Buffer<U32>, output:&mut Buffer<U32>)->Unit {
+    parallel_scatter_into(pool,rows,2,1,pack,output);
+}
+fn invoke(pool:&Executor, rows:&mut Buffer<U32>, output:&mut Buffer<U32>)->Unit {
+    parallel_scatter_into(pool,rows,2,1,pack,output);
+}
+"#;
+    native::check_program(&fixture(named)).unwrap();
+    for alias in [
+        "parallel_scatter_into(pool,output,2,1,pack,output)",
+        "forward(pool,output,output)",
+    ] {
+        let p = fixture(&format!("{named}fn alias(pool:&Executor,output:&mut Buffer<U32>)->Unit{{{alias};}}"));
+        let errors = native::check_program(&p).unwrap_err();
+        assert!(errors.iter().any(|d| d.message.contains("overlapping argument borrows")), "{errors:?}");
+    }
+    for args in [
+        "&rows,2,1,simd_value,&mut rows",
+        "&rows,2,1,simd_value,&mut wide",
+        "&rows,2,1,simd_value,&ids",
+        "&rows,2,1,scalar_value,&mut ids",
+        "&rows,2,1,with_input,&mut ids,&ids",
+    ] {
+        let p = fixture(&format!(r#"
+fn simd_value(i:USize)->Simd<U32,8> guarantees(ThreadSafe) {{ return simd_iota(); }}
+fn with_input(i:USize,x:&Buffer<U32>)->Simd<U32,8> guarantees(ThreadSafe) {{ return simd_load(x,i); }}
+fn scalar_value(i:USize)->U32 guarantees(ThreadSafe) {{ return U32(i); }}
+fn main()->Unit {{
+    let pool:Executor=executor(2,2);
+    let mut rows:Buffer<U32>=buffer<U32>(3);
+    let mut ids:Buffer<U32>=buffer<U32>(8);
+    let mut wide:Buffer<U64>=buffer<U64>(8);
+    parallel_scatter_into(&pool,{args});
+}}
+"#));
+        assert!(native::check_program(&p).is_err(), "accepted {args}");
+    }
+}

@@ -141,19 +141,23 @@ impl Verifier<'_> {
             }
             Target::Parallel => {
                 let output = match name {
-                    "parallel_for" => f.ret == Ty::Unit && result == &Ty::Unit,
+                    "parallel_for" | "parallel_for_dag" => f.ret == Ty::Unit && result == &Ty::Unit,
                     "parallel_map" => matches!(result, Ty::Buffer(t) if **t == f.ret),
+                    "parallel_scatter_into" => result == &Ty::Unit && f.ret.simd_storage().is_some_and(|(s, _)|
+                        matches!(args.get(5).map(Expr::ty), Some(Ty::Ref(t, true))
+                            if matches!(t.as_ref(), Ty::Buffer(v) if **v == Ty::Scalar(s)))),
                     "parallel_map_into" => result == &Ty::Unit && !check::affine(&f.ret, records)
                         && matches!(args.get(5).map(Expr::ty), Some(Ty::Ref(t, true))
                             if matches!(t.as_ref(), Ty::Buffer(v) if **v == f.ret)),
                     _ => false,
                 };
                 if !output || !check::parallel_callback(f, records) || !executor(&args[0])
-                    || args[1..4].iter().any(|e| e.ty() != &Ty::Scalar(Scalar::USize))
+                    || args[1..4].iter().zip(check::parallel_bounds(name))
+                        .any(|(arg, want)| !check::compatible(arg.ty(), &want))
                 {
                     return Err("parallel callback signature mismatch");
                 }
-                (if name == "parallel_map_into" { 6 } else { 5 }, 1)
+                (if matches!(name, "parallel_map_into" | "parallel_scatter_into") { 6 } else { 5 }, 1)
             }
             Target::Lock => {
                 let payload = match args[0].ty() {

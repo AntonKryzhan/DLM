@@ -1098,7 +1098,12 @@ impl Emitter<'_> {
             prefix.push_str(&more);
             values.extend(captures);
             // Keep parallel_map(into_f) distinct from parallel_map_into(f).
-            let helper = if n == "parallel_map_into" { "parallel_into" } else { n };
+            let helper = match n {
+                "parallel_map_into" => "parallel_into",
+                "parallel_for_dag" => "dag_for",
+                "parallel_scatter_into" => "scatter_into",
+                _ => n,
+            };
             return format!("({{ {prefix}dn_{helper}_{name}({}); }})", values.join(","));
         }
         if target == Target::Blocking {let Op::Name(name)=&args[0].op else{unreachable!()};let(prefix,values)=self.seq(&args[1..]);return format!("({{ {prefix}dn_spawn_blocking_{name}({}); }})",values.join(","));}
@@ -1589,6 +1594,13 @@ pub(super) fn emit_prepared(
     out.push_str(include_str!("concurrent.c"));
     if os {
         out.push_str(include_str!("os.c"));
+    }
+    if m.unit.functions.iter().any(|f| f.library.as_deref() == Some("dlm.gpu.v1")) {
+        if !legacy_needed {
+            out.push_str(include_str!(concat!(env!("OUT_DIR"), "/math_dispatch.h")));
+            out.push_str(include_str!(concat!(env!("OUT_DIR"), "/math_compute.c")));
+        }
+        out.push_str(include_str!("gpu_batch.c"));
     }
     out.push_str(include_str!("parallel.c"));
     if all_types(m).contains(&Ty::DbPool) || m.unit.functions.iter().any(|f| f.library.as_deref() == Some("dlm.db.v1")) {
