@@ -191,6 +191,67 @@ native {
 }
 
 #[test]
+fn stable_visibility_compaction() {
+    let body = r#"
+native {
+    fn check_batch(n:USize,limit:U32)->Unit{
+        let mut ids:Buffer<U32>=buffer<U32>(n);
+        let mut out:Buffer<U32>=buffer<U32>(n+1);
+        for i in 0..n {
+            ids[i]=U32((i*2053)%4096);
+            if i%17==16 { ids[i]=2147483648; }
+        }
+        for i in 0..(n+1) { out[i]=4294967295; }
+        let count:USize=simd_filter_ge_u32(&ids,limit,&mut out);
+        let mut at:USize=0;
+        for i in 0..n {
+            if ids[i]>=limit {
+                assert(at<count && out[at]==ids[i]);
+                at=at+1;
+            }
+        }
+        assert(at==count);
+        for i in count..(n+1) { assert(out[i]==4294967295); }
+    }
+    fn main()->Unit{
+        let ids:Simd<U32,8>=simd_iota();
+        let one:Simd<U32,8>=simd_splat(1);
+        let zeroes:Simd<U32,8>=simd_zero();
+        for pattern in 0..256 {
+            let keep:Mask<8>=mask_from_bits(U64(pattern));
+            let packed:Simd<U32,8>=simd_compress(keep,ids);
+            let prefix:Simd<U32,8>=simd_prefix_sum(simd_select(keep,one,zeroes));
+            let mut rest:USize=pattern;
+            let mut at:USize=0;
+            for i in 0..8 {
+                if rest%2==1 {
+                    assert(simd_extract_lane(packed,at)==U32(i));
+                    at=at+1;
+                }
+                assert(simd_extract_lane(prefix,i)==U32(at));
+                rest=rest/2;
+            }
+            assert(mask_count(keep)==at);
+            for i in at..8 { assert(simd_extract_lane(packed,i)==0); }
+        }
+        for n in 0..66 {
+            check_batch(n,0);
+            check_batch(n,2053);
+            check_batch(n,2147483648);
+            check_batch(n,4294967295);
+        }
+        for n in 2047..2050 { check_batch(n,2048); }
+    }
+}
+"#;
+    let m = checked(&format!(
+        "{}\n{body}",
+        include_str!("../../../lib/std/simd.dlm")
+    ));
+    compare(&m, &["scalar", "sse2", "avx2", "avx512", "auto"]);
+}
+
+#[test]
 fn vector_loop_and_intrinsic_across_await() {
     let m = checked(
         r#"module test.suspend
