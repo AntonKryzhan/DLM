@@ -5,6 +5,7 @@ mod q_witness_commands;
 mod network_codegen;
 mod network_protocol;
 mod riemann_command;
+mod spirv;
 
 use std::env;
 use std::fs;
@@ -431,6 +432,9 @@ fn run_audit(path: &str, policy: CheckPolicy) {
 /// check, lower to IR, emit C and compile it with the system C compiler.
 fn run_build(args: &[String]) {
     let mut policy = CheckPolicy::research();
+    let mut kernel = None;
+    let mut gpu_mode = None;
+    let mut native_flags = false;
     let mut native_options = dlm_core::native::build::Options::default();
     let mut native_optimization = false;
     let mut pgo = false;
@@ -477,7 +481,19 @@ fn run_build(args: &[String]) {
                     native_options.flags.push("-Werror=coverage-mismatch".into());
                 }
             }
+            "--spirv-kernel" | "--spirv-mode" => {
+                let flag = &args[i];
+                let slot = if flag == "--spirv-kernel" { &mut kernel } else { &mut gpu_mode };
+                i += 1;
+                let Some(value) = args.get(i).filter(|v| !v.is_empty() && !v.starts_with('-')) else {
+                    eprintln!("error: {flag} expects a value"); process::exit(2);
+                };
+                if slot.replace(value.as_str()).is_some() {
+                    eprintln!("error: duplicate {flag}"); process::exit(2);
+                }
+            }
             "--target" | "--cpu" | "--library" | "--library-dir" | "--link-object" | "--cflag" | "--plugin-profile" => {
+                native_flags = true;
                 let flag = &args[i];
                 i += 1;
                 let value = args.get(i).unwrap_or_else(|| { eprintln!("error: {flag} expects a value"); process::exit(2) });
@@ -533,6 +549,20 @@ fn run_build(args: &[String]) {
             process::exit(1);
         }
     };
+    if let Some(name) = kernel {
+        if native_flags || native_optimization || c_only || opt_report.is_some() || check_overflow || emit_ir {
+            eprintln!("error: incompatible build options for SPIR-V"); process::exit(2);
+        }
+        let Some(file) = output else {
+            eprintln!("error: --spirv-kernel requires -o <file.spv>"); process::exit(2);
+        };
+        if let Err(error) = spirv::build(&ir.native, name, gpu_mode.unwrap_or("map"), &file) {
+            eprintln!("SPIR-V build failed for {name}: {error}"); process::exit(1);
+        }
+        return;
+    } else if gpu_mode.is_some() {
+        eprintln!("error: --spirv-mode requires --spirv-kernel"); process::exit(2);
+    }
     if !ir.native.is_empty() {
         if native_optimization && c_only {
             eprintln!("error: --lto and PGO require native compilation, not --c-only"); process::exit(2);
@@ -784,6 +814,7 @@ fn print_usage_and_exit(code: i32) -> ! {
     eprintln!("options:");
     eprintln!("  --lib <dir>   search <dir> for imported modules (repeatable; also DLM_PATH)");
     eprintln!("  --opt-report  report native loop SIMD decisions on stderr (also with --c-only)");
+    eprintln!("  --spirv-kernel <fn> --spirv-mode map|mask|subgroup -o <file.spv>  compile a ThreadSafe U32 map via glslangValidator and spirv-val");
     process::exit(code);
 }
 

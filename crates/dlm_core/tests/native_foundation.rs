@@ -854,6 +854,47 @@ fn main()->Unit{
 }
 
 #[test]
+fn buffer_reserve_preserves_length_alignment_and_owned_elements() {
+    let m = mir(r#"
+record Entry repr(C){tx:Sender<U64>;}
+async fn prepare()->USize{
+ let mut b:Buffer<U32>=buffer_aligned<U32>(8,64);
+ simd_store_aligned(&mut b,0,simd_iota<Simd<U32,8>>());
+ buffer_reserve(&mut b,257);
+ await yield_now();
+ let ids:Simd<U32,8>=simd_load_aligned(&b,0);
+ assert(len(&b)==8 && simd_reduce_add(ids)==28);
+ buffer_reserve(&mut b,1);
+ for i in 8..257 { push(&mut b,U32(i)); }
+ resize(&mut b,8);
+ resize(&mut b,257);
+ assert(b[7]==7 && b[8]==0 && b[256]==0);
+ return len(&b);
+}
+fn main()->Unit{
+ assert(block_on(prepare())==257);
+ let mut entries:Buffer<Entry>=buffer<Entry>(0);
+ buffer_reserve(&mut entries,8);
+ let tx:Sender<U64>=channel<U64>(1);
+ let rx:Receiver<U64>=channel_receiver(&tx);
+ push(&mut entries,Entry(move tx));
+ buffer_reserve(&mut entries,128);
+ assert(len(&entries)==1 && receiver_connected(&rx));
+ resize(&mut entries,0);
+ assert(!receiver_connected(&rx));
+ print("reserved");
+}
+"#);
+    let mut vm = native::vm::Vm::new(&m);
+    vm.run().unwrap();
+    assert_eq!(vm.output, ["reserved"]);
+    assert_eq!(run_c(&m), "reserved\n");
+    reject("fn f(b:&Buffer<U8>)->Unit{buffer_reserve(b,4);}", "requires &mut Buffer");
+    reject("fn f(b:&mut Buffer<U8>)->Unit guarantees(NoAlloc){buffer_reserve(b,4);}", "NoAlloc");
+    reject("fn f(b:&mut Buffer<U8>)->Unit{let s:Slice<U8>=slice(b,0,1);buffer_reserve(b,8);print(s[0]);}", "borrow");
+}
+
+#[test]
 fn buffer_alignment_uses_element_layout_and_preserves_values_on_growth() {
     let m = mir(r#"
 record Wide repr(C,align=64){value:U64;}

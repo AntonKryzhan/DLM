@@ -50,6 +50,17 @@ fn parallel_helpers(m: &Mir, all: &BTreeSet<Ty>) -> String {
         }
         if map {
             let c = c_type(&buffer);
+            if !check::affine(&f.ret, &m.unit.records) {
+                writeln!(
+                    out,
+                    "static uint8_t dn_parallel_into_{name}(dn_executor *const *executor, size_t first, size_t end, size_t grain, {c} *output{params}) {{\n \
+                    {setup}\n \
+                    if (end>first && end-first>output->len) dn_fail(\"parallel_map_into destination too short\");\n \
+                    dn_parallel_args_{name} state={{ .first=first, .out=output->data{init} }};\n \
+                    dn_parallel_check({run}); return 0;\n}}"
+                )
+                .unwrap();
+            }
             writeln!(
                 out,
                 "static {c} dn_parallel_map_{name}({signature}) {{\n \

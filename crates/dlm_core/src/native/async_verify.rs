@@ -140,17 +140,20 @@ impl Verifier<'_> {
                 (index + 1, 0)
             }
             Target::Parallel => {
-                let output = if name == "parallel_for" {
-                    f.ret == Ty::Unit && result == &Ty::Unit
-                } else {
-                    matches!(result, Ty::Buffer(t) if **t == f.ret)
+                let output = match name {
+                    "parallel_for" => f.ret == Ty::Unit && result == &Ty::Unit,
+                    "parallel_map" => matches!(result, Ty::Buffer(t) if **t == f.ret),
+                    "parallel_map_into" => result == &Ty::Unit && !check::affine(&f.ret, records)
+                        && matches!(args.get(5).map(Expr::ty), Some(Ty::Ref(t, true))
+                            if matches!(t.as_ref(), Ty::Buffer(v) if **v == f.ret)),
+                    _ => false,
                 };
                 if !output || !check::parallel_callback(f, records) || !executor(&args[0])
                     || args[1..4].iter().any(|e| e.ty() != &Ty::Scalar(Scalar::USize))
                 {
                     return Err("parallel callback signature mismatch");
                 }
-                (5, 1)
+                (if name == "parallel_map_into" { 6 } else { 5 }, 1)
             }
             Target::Lock => {
                 let payload = match args[0].ty() {
@@ -231,7 +234,7 @@ impl Verifier<'_> {
                 *result == size && matches!(base, Ty::Array(..) | Ty::Buffer(_) | Ty::Slice(..)
                     | Ty::ForeignBuffer(_) | Ty::Str)
             }
-            "push" | "resize" => {
+            "push" | "resize" | "buffer_reserve" => {
                 let [buf, value] = args else { return Err("buffer argument count mismatch") };
                 let Ty::Ref(t, true) = buf.ty() else { return Err("buffer requires mutable reference") };
                 let Ty::Buffer(item) = t.as_ref() else { return Err("invalid buffer type") };

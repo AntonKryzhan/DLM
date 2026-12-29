@@ -576,9 +576,11 @@ impl<'a> Vm<'a> {
                             .map_err(|_| "parallel range exceeds host address width")?;
                     }
                     let Op::Name(name) = &args[4].op else { unreachable!() };
+                    let into = n == "parallel_map_into";
+                    let destination = if into { Some(self.expr(&args[5], env)?) } else { None };
                     let mut captures = Vec::new();
-                    for arg in &args[5..] { captures.push(self.expr(arg, env)?); }
-                    return super::concurrent::parallel(self, &pool, name, bounds, captures, n == "parallel_map");
+                    for arg in &args[5 + usize::from(into)..] { captures.push(self.expr(arg, env)?); }
+                    return super::concurrent::parallel(self, &pool, name, bounds, captures, n == "parallel_map", destination);
                 }
                 if target == Target::Blocking {
                     let Op::Name(name)=&args[0].op else{unreachable!()};let mut values=Vec::new();for arg in &args[1..]{values.push(super::concurrent::Wire::take(self.expr(arg,env)?)?);}
@@ -877,7 +879,7 @@ impl<'a> Vm<'a> {
             "box" => Ok(Value::Ref(cell(v[0].clone()))),
             "zero" | "union_zero" => Ok(self.zero(ret)),
             "len" => v[0].storage_len(),
-            "resize" => {
+            "resize" | "buffer_reserve" => {
                 let Value::Ref(c) = &v[0] else { unreachable!() };
                 let Value::Seq(seq) = c.borrow().clone() else {
                     unreachable!()
@@ -888,6 +890,16 @@ impl<'a> Vm<'a> {
                 };
                 let Ty::Buffer(t) = &**t else { unreachable!() };
                 let mut values = seq.borrow_mut();
+                if n == "buffer_reserve" {
+                    if len > values.capacity() {
+                        if len > 16_777_216 {
+                            return Err("interpreter allocation budget exceeded".into());
+                        }
+                        let additional = len - values.len();
+                        values.try_reserve_exact(additional).map_err(|_| "buffer allocation failed")?;
+                    }
+                    return Ok(Value::Unit);
+                }
                 if len > values.len() {
                     if !check::zeroable(t, &self.mir.unit.records) {
                         return Err("element type requires explicit initialization".into());

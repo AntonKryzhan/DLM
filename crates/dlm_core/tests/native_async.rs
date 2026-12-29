@@ -630,11 +630,14 @@ fn receive(x: U64) -> U64 guarantees(ThreadSafe) { return x; }
 fn select(x: U64) -> U64 guarantees(ThreadSafe) { return x + U64(1); }
 fn spawn(x: U64, y: U64) -> U64 guarantees(ThreadSafe) { return x + y; }
 fn parallel_map(x: U64) -> U64 guarantees(ThreadSafe) { return x * 2; }
+fn parallel_map_into(x: U64) -> U64 { return x + U64(2); }
+fn buffer_reserve(x: U64) -> U64 { return x + U64(3); }
 async fn produce() -> U64 { await yield_now(); return U64(10); }
 async fn main() -> Unit {
     let x: U64 = receive(await produce());
     let result: U64 = spawn(parallel_map(x), select(await produce()));
     assert(result == U64(31));
+    assert(buffer_reserve(parallel_map_into(result)) == U64(36));
     print("existing declarations OK");
 }
 "#,

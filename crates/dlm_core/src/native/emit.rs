@@ -587,7 +587,8 @@ static {vc} dn_take_{k}({c} p){{dn_nonnull(p);{vc} v=p->value;p->active=false;dn
             } else {
                 String::new()
             };
-            writeln!(o,"static uint8_t dn_push_{k}({c} *x,{vc} v){{if(x->len==SIZE_MAX)dn_fail(\"buffer length overflow\");if(x->len==x->cap){{size_t cap=x->cap>SIZE_MAX/2?x->len+1:x->cap?x->cap*2:4;{vc} *p=dn_allocate_aligned(dn_size(cap,sizeof({vc})),x->data?((dn_mem*)x->data-1)->alignment:_Alignof({vc}));if(x->len)memcpy(p,x->data,x->len*sizeof({vc}));dn_deallocate(x->data);x->data=p;x->cap=cap;dn_detach(p);}}x->data[x->len]=v;{retain_value}x->len++;return 0;}}").unwrap();
+            writeln!(o,"static uint8_t dn_reserve_{k}({c} *x,size_t cap){{if(cap<=x->cap)return 0;{vc} *p=dn_allocate_aligned(dn_size(cap,sizeof({vc})),x->data?((dn_mem*)x->data-1)->alignment:_Alignof({vc}));if(x->len)memcpy(p,x->data,x->len*sizeof({vc}));dn_deallocate(x->data);x->data=p;x->cap=cap;dn_detach(p);return 0;}}").unwrap();
+            writeln!(o,"static uint8_t dn_push_{k}({c} *x,{vc} v){{if(x->len==SIZE_MAX)dn_fail(\"buffer length overflow\");if(x->len==x->cap)dn_reserve_{k}(x,x->cap>SIZE_MAX/2?x->len+1:x->cap?x->cap*2:4);x->data[x->len]=v;{retain_value}x->len++;return 0;}}").unwrap();
             let valid = if check::zeroable(v, records) {
                 String::new()
             } else {
@@ -600,7 +601,7 @@ static {vc} dn_take_{k}({c} p){{dn_nonnull(p);{vc} v=p->value;p->active=false;dn
             } else {
                 String::new()
             };
-            writeln!(o,"static uint8_t dn_resize_{k}({c} *x,size_t n){{{valid}if(n<x->len){{{shrink}}}if(n>x->cap){{size_t cap=n;{vc} *p=dn_allocate_aligned(dn_size(cap,sizeof({vc})),x->data?((dn_mem*)x->data-1)->alignment:_Alignof({vc}));if(x->len)memcpy(p,x->data,x->len*sizeof({vc}));dn_deallocate(x->data);x->data=p;dn_detach(p);x->cap=cap;}}if(n>x->len)memset(x->data+x->len,0,(n-x->len)*sizeof({vc}));x->len=n;return 0;}}").unwrap();
+            writeln!(o,"static uint8_t dn_resize_{k}({c} *x,size_t n){{{valid}if(n<x->len){{{shrink}}}if(n>x->cap)dn_reserve_{k}(x,n);else if(n>x->len)memset(x->data+x->len,0,(n-x->len)*sizeof({vc}));x->len=n;return 0;}}").unwrap();
         }
         Ty::Boxed(v) => {
             let vc = c_type(v);
@@ -1096,7 +1097,9 @@ impl Emitter<'_> {
             let (more, captures) = self.seq(&args[5..]);
             prefix.push_str(&more);
             values.extend(captures);
-            return format!("({{ {prefix}dn_{n}_{name}({}); }})", values.join(","));
+            // Keep parallel_map(into_f) distinct from parallel_map_into(f).
+            let helper = if n == "parallel_map_into" { "parallel_into" } else { n };
+            return format!("({{ {prefix}dn_{helper}_{name}({}); }})", values.join(","));
         }
         if target == Target::Blocking {let Op::Name(name)=&args[0].op else{unreachable!()};let(prefix,values)=self.seq(&args[1..]);return format!("({{ {prefix}dn_spawn_blocking_{name}({}); }})",values.join(","));}
         if target == Target::SpawnFuture {
@@ -1249,6 +1252,7 @@ impl Emitter<'_> {
             "zero"|"union_zero"=>format!("(({c}){{0}})"),
             "len"=>storage(0).1,
             "resize"=>{let Ty::Ref(t,_)=args[0].ty() else{unreachable!()};format!("dn_resize_{}({},{})",key(t),a(0),a(1))},
+            "buffer_reserve"=>{let Ty::Ref(t,_)=args[0].ty() else{unreachable!()};format!("dn_reserve_{}({},{})",key(t),a(0),a(1))},
             "split_at_mut"=>{let(data,len)=storage(0);let Ty::Split(t)=ret else{unreachable!()};let sc=c_type(&Ty::Slice(t.clone(),true));format!("({{ dn_range({},0,{len});({c}){{({sc}){{{data},{}}},({sc}){{{data}?{data}+{}:NULL,{len}-{}}}}}; }})",a(1),a(1),a(1),a(1))},
             "slice"|"mut_slice"=>{let(data,len)=storage(0);format!("({{ dn_range({},{},{len});({c}){{{data}?{data}+{}:NULL,{}}}; }})",a(1),a(2),a(1),a(2))},
             "borrowed_ptr"|"as_raw"=>format!("(({c}){})",a(0)),
@@ -1349,8 +1353,15 @@ impl Emitter<'_> {
             writeln!(o, "{} volatile {}={{0}};", c_type(&t), self.local(&n)).unwrap();
         }
         o.push_str(&self.guard(index));
-        for s in b {
-            o.push_str(&self.region(g, s));
+        let mut rest = b;
+        while let Some((s, tail)) = rest.split_first() {
+            if let Some((lanes, code)) = self.simd_pack(g, rest) {
+                o.push_str(&code);
+                rest = &rest[lanes..];
+            } else {
+                o.push_str(&self.region(g, s));
+                rest = tail;
+            }
         }
         o.push_str(&self.cleanup(index));
         self.locals.pop();

@@ -150,6 +150,12 @@ native {
         assert(mask_to_bits(simd_is_negative_zero(a))==1);
         assert(mask_to_bits(simd_is_inf(a))==24 && mask_to_bits(simd_is_nan(a))==4);
         assert(mask_to_bits(simd_is_subnormal(a))==32);
+        let subset:Simd<F32,8>=simd_compress(mask_from_bits<Mask<8>>(45),a);
+        let mut out:Array<F32,5>=zero();
+        simd_masked_store(&mut out,1,mask_from_count<Mask<8>>(4),subset);
+        assert(bits(out[1])==bits(input[0]) && bits(out[2])==bits(input[2]));
+        assert(bits(out[3])==bits(input[3]) && bits(out[4])==bits(input[5]));
+        assert(bits(simd_extract_lane(subset,4))==U32(0));
         assert(simd_extract_lane(simd_round_even(a),6)==2.0);
         let f:Array<F32,4>=array(16777216.0,1.0,-16777216.0,1.0);
         let v:Simd<F32,4>=simd_load(&f,0);
@@ -194,6 +200,25 @@ native {
 fn stable_visibility_compaction() {
     let body = r#"
 native {
+    fn check_mask16(pattern:USize)->Unit{
+        let ids:Simd<U32,16>=simd_wrapping_add(simd_iota<Simd<U32,16>>(),simd_splat(1));
+        let keep:Mask<16>=mask_from_bits(U64(pattern));
+        let packed:Simd<U32,16>=simd_compress(keep,ids);
+        let mut slots:Array<U32,18>=zero();
+        simd_masked_store(&mut slots,1,keep,ids);
+        let mut rest:USize=pattern;
+        let mut at:USize=0;
+        for i in 0..16 {
+            if rest%2==1 {
+                assert(slots[i+1]==U32(i+1));
+                assert(simd_extract_lane(packed,at)==U32(i+1));
+                at=at+1;
+            } else { assert(slots[i+1]==0); }
+            rest=rest/2;
+        }
+        assert(slots[0]==0 && slots[17]==0);
+        for i in at..16 { assert(simd_extract_lane(packed,i)==0); }
+    }
     fn check_batch(n:USize,limit:U32)->Unit{
         let mut ids:Buffer<U32>=buffer<U32>(n);
         let mut out:Buffer<U32>=buffer<U32>(n+1);
@@ -218,6 +243,7 @@ native {
         let one:Simd<U32,8>=simd_splat(1);
         let zeroes:Simd<U32,8>=simd_zero();
         for pattern in 0..256 {
+            check_mask16(pattern+256*((pattern*37)%256));
             let keep:Mask<8>=mask_from_bits(U64(pattern));
             let packed:Simd<U32,8>=simd_compress(keep,ids);
             let prefix:Simd<U32,8>=simd_prefix_sum(simd_select(keep,one,zeroes));
@@ -234,6 +260,9 @@ native {
             assert(mask_count(keep)==at);
             for i in at..8 { assert(simd_extract_lane(packed,i)==0); }
         }
+        check_mask16(255);
+        check_mask16(65280);
+        check_mask16(65535);
         for n in 0..66 {
             check_batch(n,0);
             check_batch(n,2053);
@@ -248,6 +277,11 @@ native {
         "{}\n{body}",
         include_str!("../../../lib/std/simd.dlm")
     ));
+    let c = native::emit::emit(&m, true);
+    assert_eq!(c.matches("dn_compress8_index[256]").count(), 1);
+    assert!(c.contains("_mm256_permutevar8x32_epi32"));
+    assert!(c.contains("_mm256_maskstore_epi32"));
+    assert!(c.contains("_mm512_maskz_compress_epi32"));
     compare(&m, &["scalar", "sse2", "avx2", "avx512", "auto"]);
 }
 

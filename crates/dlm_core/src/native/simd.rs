@@ -530,13 +530,19 @@ pub fn inventory() -> String {
                 Eq | Ne | Lt | Le | Gt | Ge => {
                     "packed compare and movemask or k mask where supported"
                 }
-                Compress | Expand | Select => {
+                Compress => {
+                    "AVX512 for 512-bit dword/qword vectors, AVX2 stable dword permutation for 8/16 lanes, ordered fallback"
+                }
+                Expand | Select => {
                     "AVX512 for eligible 512-bit values, ordered lane fallback"
                 }
                 Load | Store | LoadAligned | StoreAligned | Bitcast => {
                     "checked storage or representation copy"
                 }
-                LoadMasked | LoadMerge | StoreMasked => {
+                StoreMasked => {
+                    "AVX512 for 512-bit values, AVX2 masked dword stores for 8/16 lanes, active lanes only"
+                }
+                LoadMasked | LoadMerge => {
                     "AVX512 for 512-bit values, active lanes only"
                 }
                 Permute | Shuffle => "AVX2 dword permutation or AVX512 word/dword/qword permutation for matching widths, checked lane fallback",

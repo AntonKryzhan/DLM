@@ -1788,7 +1788,7 @@ impl<'a> Check<'a> {
                 if self.async_ {return Err(error(l,"use await inside async fn instead of block_on"));}
                 self.move_value(&args[0],env)?;self.effect.alloc=true;self.effect.blocking=true;self.effect.fail=true;Ok(*t)
             }
-            "parallel_for" | "parallel_map" => {
+            "parallel_for" | "parallel_map" | "parallel_map_into" => {
                 if args.len() < 5 || !types.is_empty() {
                     return Err(error(l, "parallel loop expects &Executor, start, end, grain, a ThreadSafe function and captures"));
                 }
@@ -1799,20 +1799,28 @@ impl<'a> Check<'a> {
                 if !parallel_callback(f, self.records) || (n == "parallel_for" && f.ret != Ty::Unit) {
                     return Err(error(l, "parallel callback must be a checked ThreadSafe function taking USize and copyable data or shared Sync references; parallel_for requires Unit"));
                 }
+                let into = n == "parallel_map_into";
+                if into && affine(&f.ret, self.records) {
+                    return Err(error(l, "parallel_map_into requires a copyable callback result"));
+                }
                 let index = Ty::Scalar(Scalar::USize);
                 let before = env.pending.len();
                 self.args(&mut args[..4], &[Ty::Ref(Box::new(Ty::Executor), false),
                     index.clone(), index.clone(), index], env, l)?;
                 args[4].ty = Some(Ty::Unit);
-                self.args(&mut args[5..], &f.params.iter().skip(1).map(|(_, t)| t.clone())
-                    .collect::<Vec<_>>(), env, l)?;
+                let mut params = Vec::with_capacity(f.params.len());
+                if into {
+                    params.push(Ty::Ref(Box::new(Ty::Buffer(Box::new(f.ret.clone()))), true));
+                }
+                params.extend(f.params.iter().skip(1).map(|(_, t)| t.clone()));
+                self.args(&mut args[5..], &params, env, l)?;
                 env.pending.truncate(before);
                 self.effect.calls.insert(f.name.clone());
                 self.effect.alloc = true;
                 self.effect.blocking = true;
                 self.effect.fail = true;
                 self.effect.unbounded = true;
-                Ok(if n == "parallel_for" { Ty::Unit } else { Ty::Buffer(Box::new(f.ret.clone())) })
+                Ok(if n == "parallel_map" { Ty::Buffer(Box::new(f.ret.clone())) } else { Ty::Unit })
             }
             "spawn_blocking" => {
                 if !self.async_ || args.is_empty() {return Err(error(l,"spawn_blocking requires an async scope and a ThreadSafe native function"));}
@@ -2340,14 +2348,14 @@ impl<'a> Check<'a> {
                 self.effect.fail = true;
                 Ok(Ty::Unit)
             }
-            "resize" => {
+            "resize" | "buffer_reserve" => {
                 arity(2)?;
                 if place(&args[0]).is_some_and(|p| env.bounds.values().any(|b| overlaps(&p, b))) {
-                    return Err(error(l, "resize would invalidate a proved traversal bound"));
+                    return Err(error(l, format!("{n} would invalidate a proved traversal bound")));
                 }
                 let t = self.expr(&mut args[0], None, env)?;
                 if !matches!(t,Ty::Ref(ref t,true) if matches!(&**t,Ty::Buffer(_))) {
-                    return Err(error(l, "resize requires &mut Buffer"));
+                    return Err(error(l, format!("{n} requires &mut Buffer")));
                 }
                 self.expect(&mut args[1], &Ty::Scalar(Scalar::USize), env)?;
                 self.effect.alloc = true;
@@ -3190,7 +3198,7 @@ impl<'a> Check<'a> {
 pub(super) fn contextual_builtin(n: &str) -> bool {
     (SimdOp::parse(n).is_some() && !matches!(n, "simd_splat" | "simd_add" | "simd_mul" | "simd_eq"
         | "simd_load" | "simd_load_aligned" | "simd_store" | "simd_store_aligned")) || matches!(n,
-        "abi_fingerprint" | "cast_exact" | "parallel_for" | "parallel_map" | "log2" | "atan2" | "fmod" | "ldexp"
+        "abi_fingerprint" | "cast_exact" | "buffer_reserve" | "parallel_for" | "parallel_map" | "parallel_map_into" | "log2" | "atan2" | "fmod" | "ldexp"
         | "mutex" | "rwlock" | "mutex_clone" | "rwlock_clone" | "mutex_with" | "rw_read" | "rw_write"
         | "lock_poisoned" | "lock_clear_poison" | "sleep" | "yield_now" | "select" | "block_on"
         | "spawn_child" | "spawn_blocking" | "send_async" | "receive_async" | "receive_async_or" | "executor" | "spawn"

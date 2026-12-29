@@ -27,6 +27,32 @@ native {
         }
     }
 
+    export unsafe fn uniform32(px:Ptr<F32>, pw:Ptr<F32>, end:USize, nw:USize, tap:USize) -> Unit {
+        let mut x:ForeignBuffer<F32> = foreign(px,end);
+        let w:ForeignBuffer<F32> = foreign(pw,nw);
+        for i in 2..end {
+            x[i] = x[i]+1.0;
+            let scale:F32 = w[tap]*2.0;
+            x[i] = x[i]*scale + w[tap]*2.0;
+        }
+    }
+
+    export unsafe fn pack32(px:Ptr<F32>, py:Ptr<F32>, nx:USize, ny:USize, k:F32) -> Unit {
+        let mut x:ForeignBuffer<F32> = foreign(px,nx);
+        let y:ForeignBuffer<F32> = foreign(py,ny);
+        x[1] = y[1]*k+2.0;
+        x[2] = y[2]*k+2.0;
+        x[3] = y[3]*k+2.0;
+        x[4] = y[4]*k+2.0;
+    }
+
+    fn in_place(x:&mut Array<F64,41>) -> Unit {
+        x[0] = x[0]*0.5;
+        x[1] = x[1]*0.5;
+        for i in 2..41 { x[i] = x[i]+x[0]; }
+        for i in 0..41 { x[i] = x[i]+x[0]; }
+    }
+
     fn xyz64(x:&mut Buffer<F64>, y:&mut Buffer<F64>, z:&mut Buffer<F64>,
         a:&Buffer<F64>, b:&Buffer<F64>, c:&Buffer<F64>, end:USize) -> Unit {
         for i in 3..end {
@@ -74,6 +100,13 @@ native {
     }
 
     export fn check_buffers() -> Unit {
+        let mut arr:Array<F64,41> = zero();
+        arr[0] = 4.0;
+        arr[1] = -0.0;
+        in_place(&mut arr);
+        assert(arr[0]==4.0 && arr[1]==4.0);
+        for i in 2..41 { assert(arr[i]==6.0); }
+
         let mut u:Buffer<F32> = buffer<F32>(43);
         let mut v:Buffer<F32> = buffer<F32>(43);
         halves(&mut u);
@@ -134,6 +167,31 @@ static void check(size_t x, size_t y, size_t b, size_t end, size_t ny) {
     else assert(!err);
     assert(!memcmp(data,ref,sizeof data));
 }
+static void check_uniform(size_t base,size_t tap,size_t end,size_t nw){
+    float data[96], ref[96];
+    for(size_t i=0;i<96;i++)data[i]=ref[i]=(float)(i+1)*0.25f;
+    for(size_t i=2;i<end;i++){
+        ref[i]+=1.0f;
+        if(tap>=nw)break;
+        float scale=ref[base+tap]*2.0f;
+        ref[i]=ref[i]*scale+scale;
+    }
+    uniform32(data,nw?data+base:NULL,end,nw,tap);
+    const char *err=dlm_native_last_error();
+    if(end>2 && tap>=nw)assert(err && strstr(err,"index out of bounds"));
+    else assert(!err);
+    assert(!memcmp(data,ref,sizeof data));
+}
+static void check_pack(size_t x,size_t y,size_t nx,size_t ny){
+    float data[16], ref[16];
+    for(size_t i=0;i<16;i++)data[i]=ref[i]=(float)(i+1);
+    for(size_t i=1;i<=4 && i<nx && i<ny;i++)ref[x+i]=ref[y+i]*0.25f+2.0f;
+    pack32(data+x,data+y,nx,ny,0.25f);
+    const char *err=dlm_native_last_error();
+    if(nx<5 || ny<5)assert(err && strstr(err,"index out of bounds"));
+    else assert(!err);
+    assert(!memcmp(data,ref,sizeof data));
+}
 int main(void) {
     dlm_native_thread_init();
     overlay();
@@ -146,6 +204,15 @@ int main(void) {
     check(0,48,0,41,41);   // b[i] must see the new x[i]
     check(0,0,192,41,41);  // both writes target the same lane
     check(0,48,192,41,17); // x[17] is stored before y[17] fails
+    for(size_t end=0;end<=41;end++)check_uniform(48,1,end,9);
+    check_uniform(0,1,41,41);  // read just before destination
+    check_uniform(7,3,41,9);  // interior alias via a different base
+    check_uniform(0,2,41,41);  // updated on the first iteration
+    check_uniform(0,SIZE_MAX,2,0); // empty, null pointer and invalid index
+    check_uniform(0,SIZE_MAX,41,0); // one store before the error
+    for(size_t nx=0;nx<=6;nx++)for(size_t ny=0;ny<=6;ny++)check_pack(8,0,nx,ny);
+    check_pack(1,0,5,5); // true dependence between statements
+    check_pack(0,0,5,5);
     float shared[41]={0};
     overwrite32(shared,shared,41);
     assert(!dlm_native_last_error());
@@ -175,6 +242,19 @@ fn grouped_float_loops_preserve_scalar_order_and_bounds() {
     }
     let dir = std::env::temp_dir().join(format!("dlm-simd-groups-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
+    let mut report = String::new();
+    native::build::build_with_report(
+        &m,
+        &dir.join("inspect"),
+        &native::build::Options::default(),
+        true,
+        Some(&mut report),
+    )
+    .unwrap();
+    assert!(report.contains("uniform32 cpu=auto guarded F32 stores=1 inputs=1 max-bytes=64 licm=2 point-loads=1 bounds=2"), "{report}");
+    assert!(report.contains("pack32 cpu=auto slp F32"), "{report}");
+    assert!(report.contains("in_place cpu=auto slp F64"), "{report}");
+    assert!(report.contains("in_place cpu=auto guarded F64 stores=1 inputs=1 max-bytes=64 licm=1 point-loads=1 bounds=0"), "{report}");
     let source = dir.join("groups.c");
     c.push_str(HOST);
     fs::write(&source, c).unwrap();

@@ -63,13 +63,16 @@ static uint64_t dn_simd_caps(void){
     let mut used = BTreeSet::new();
     let mut half = all_types(m).iter().any(|t| t.half_format().is_some());
     let mut vnni = false;
+    let mut compress32 = false;
     for f in &m.unit.functions {
         if let Some(b) = &f.body {
-            simd::visit(b, &mut |op, _, args| {
+            simd::visit(b, &mut |op, e, args| {
                 if let Some(inst) = op.instruction() {
                     used.insert((op, if inst.immediate { simd::imm8(args) } else { 0 }));
                 }
                 vnni |= op == SimdOp::DotU8I8;
+                compress32 |= op == SimdOp::Compress
+                    && matches!(e.ty().simd_storage(), Some((s, 8 | 16)) if s.bits() == 32);
                 half |= matches!(
                     op,
                     SimdOp::Half | SimdOp::Bfloat | SimdOp::FromHalf | SimdOp::FromBfloat
@@ -79,6 +82,9 @@ static uint64_t dn_simd_caps(void){
     }
     if half {
         out.push_str(include_str!("simd_half.c"));
+    }
+    if compress32 {
+        simd_compress_table(out);
     }
     if vnni {
         out.push_str(r#"
@@ -106,6 +112,37 @@ __attribute__((target("avx512vnni"))) static void dn_dot_u8_i8_512(void *dst,con
         writeln!(out,"__attribute__((target(\"{}\"))) static void dn_ins_{name}_{imm}(void *dst{params}){{{loads}{reg} r={}({});memcpy(dst,&r,sizeof r);}}",
             i.feature,i.intrinsic,args.join(",")).unwrap();
     }
+}
+
+// One 2 KiB table per translation unit. Sign extension gives each padding
+// index an all-ones dword, so the permuted tail can be cleared in parallel.
+fn simd_compress_table(out: &mut String) {
+    out.push_str(
+        r#"
+#if DN_X86 && (!DN_CPU_PROFILE || DN_CPU_PROFILE >= 3)
+static const int8_t dn_compress8_index[256][8] = {
+"#,
+    );
+    for mask in 0u8..=255 {
+        let lanes = (0..8).filter(|i| mask & (1 << i) != 0);
+        out.push('{');
+        for lane in lanes.chain(std::iter::repeat(-1)).take(8) {
+            write!(out, "{lane},").unwrap();
+        }
+        out.push_str("},\n");
+    }
+    out.push_str(
+        r#"};
+__attribute__((target("avx2"))) static inline __m256i dn_compress8x32(const void *src,uint8_t mask){
+    __m256i x;memcpy(&x,src,32);
+    __m128i row=_mm_setzero_si128();memcpy(&row,dn_compress8_index[mask],8);
+    __m256i index=_mm256_cvtepi8_epi32(row);
+    x=_mm256_permutevar8x32_epi32(x,index);
+    return _mm256_andnot_si256(_mm256_srai_epi32(index,31),x);
+}
+#endif
+"#,
+    );
 }
 
 // Specialize a whole kernel, never the struct ABI of its arguments. The
@@ -396,9 +433,10 @@ fn simd_memory_c(op: SimdOp, args: &[Expr], v: &[String], ret: &Ty) -> String {
     let (s, n) = t.simd_storage().unwrap();
     let mut prologue = format!("size_t len={len};");
     let mut end = String::new();
-    if n * s.bits() as usize == 512 && !op.indexed() {
-        prologue.push_str(&simd_masked_memory(op, s, v));
-        end.push_str("\n#endif\n");
+    if !op.indexed() {
+        let fast = simd_masked_memory(op, s, n, v);
+        end = simd_end_guards(&fast);
+        prologue.push_str(&fast);
     }
     write!(
         prologue,
@@ -934,8 +972,26 @@ fn simd_end_guards(code: &str) -> String {
 
 fn simd_select_c(op: SimdOp, s: Scalar, n: usize, v: &[String]) -> String {
     use SimdOp::*;
+    let mut avx2 = String::new();
+    if op == Compress && s.bits() == 32 && matches!(n, 8 | 16) {
+        write!(avx2, "\n#if DN_SIMD_BYTES >= 32\n {{unsigned m=(unsigned){}.bits[0];__m256i lo=dn_compress8x32({}.data,m);", v[0], v[1]).unwrap();
+        if n == 16 {
+            // VPERMD wraps negative indices mod 8. Those lanes belong to
+            // the upper result. The others fill the zeros after lo, with
+            // no variable-offset stores or reloads across the two halves.
+            write!(avx2, "
+    __m256i hi=dn_compress8x32({}.data+8,m>>8);
+    __m256i shift=_mm256_sub_epi32(_mm256_setr_epi32(0,1,2,3,4,5,6,7),_mm256_set1_epi32(__builtin_popcount(m&255u)));
+    __m256i rotated=_mm256_permutevar8x32_epi32(hi,shift);
+    __m256i neg=_mm256_srai_epi32(shift,31);
+    lo=_mm256_or_si256(lo,_mm256_andnot_si256(neg,rotated));
+    hi=_mm256_and_si256(neg,rotated);
+    memcpy(r.data+8,&hi,32);", v[1]).unwrap();
+        }
+        avx2.push_str("memcpy(r.data,&lo,32);}\n#else\n");
+    }
     if n * s.bits() as usize != 512 || !matches!(op, Compress | Expand | Select) {
-        return String::new();
+        return avx2;
     }
     let bits = s.bits();
     if bits < 32 && op != Select {
@@ -959,29 +1015,53 @@ fn simd_select_c(op: SimdOp, s: Scalar, n: usize, v: &[String]) -> String {
         Expand => format!("x=_mm512_maskz_expand_{kind}(m,x);"),
         _ => unreachable!(),
     };
-    format!("\n#if DN_SIMD_BYTES == 64\n {{uint64_t m={}.bits[0];{ty} x;memcpy(&x,{}.data,64);{expr}memcpy(r.data,&x,64);}}\n#else\n",v[0],v[1])
+    format!("\n#if DN_SIMD_BYTES == 64\n {{uint64_t m={}.bits[0];{ty} x;memcpy(&x,{}.data,64);{expr}memcpy(r.data,&x,64);}}\n#else\n{avx2}",v[0],v[1])
 }
 
 // Masked memory is fault-suppressing, including at the end of a page.
 // Do not form an out-of-object pointer even for an all-zero hardware mask.
-fn simd_masked_memory(op: SimdOp, s: Scalar, v: &[String]) -> String {
+fn simd_masked_memory(op: SimdOp, s: Scalar, n: usize, v: &[String]) -> String {
     use SimdOp::*;
     let (a, b) = (&v[0], &v[1]);
     let mask = &v[2];
     let last = v.last().unwrap();
     let bits = s.bits();
-    let mut result=format!("\n#if DN_SIMD_BYTES == 64\n{{uint64_t live={mask}.bits[0];if(live){{if({b}>=len||63u-__builtin_clzll(live)>=len-{b})dn_fail(\"SIMD memory out of bounds\");");
+    let mut result = String::new();
+    let guard = format!("{{uint64_t live={mask}.bits[0];if(live){{if({b}>=len||63u-__builtin_clzll(live)>=len-{b})dn_fail(\"SIMD memory out of bounds\");");
     let addr = format!("{a}->data+{b}");
-    if op == StoreMasked {
-        write!(
-            result,
-            "__m512i x;memcpy(&x,{last}.data,64);_mm512_mask_storeu_epi{bits}({addr},live,x);"
-        )
-        .unwrap();
-    } else {
-        write!(result,"__m512i x;memcpy(&x,r.data,64);x=_mm512_mask_loadu_epi{bits}(x,live,{addr});memcpy(r.data,&x,64);").unwrap();
+    if n * bits as usize == 512 {
+        write!(result, "\n#if DN_SIMD_BYTES == 64\n{guard}").unwrap();
+        if op == StoreMasked {
+            write!(
+                result,
+                "__m512i x;memcpy(&x,{last}.data,64);_mm512_mask_storeu_epi{bits}({addr},live,x);"
+            )
+            .unwrap();
+        } else {
+            write!(result,"__m512i x;memcpy(&x,r.data,64);x=_mm512_mask_loadu_epi{bits}(x,live,{addr});memcpy(r.data,&x,64);").unwrap();
+        }
+        result.push_str("}}\n#else\n");
     }
-    result.push_str("}}\n#else\n");
+    if op == StoreMasked && bits == 32 && matches!(n, 8 | 16) {
+        let (ty, ptr, kind) = if s == Scalar::F32 {
+            ("__m256", "float", "ps")
+        } else {
+            ("__m256i", "int", "epi32")
+        };
+        write!(result, "
+#if DN_SIMD_BYTES >= 32
+{guard}
+for(size_t j=0;j<{n};j+=8){{
+    unsigned part=(unsigned)(live>>j)&255u;
+    if(part){{
+        {ty} x;memcpy(&x,{last}.data+j,32);
+        __m256i signs=_mm256_sllv_epi32(_mm256_set1_epi32(part),_mm256_setr_epi32(31,30,29,28,27,26,25,24));
+        _mm256_maskstore_{kind}(({ptr}*)({addr}+j),signs,x);
+    }}
+}}}}}}
+#else
+").unwrap();
+    }
     result
 }
 
