@@ -514,6 +514,15 @@ REVIEWED_BATCH_UPDATES = {
 }
 
 
+REVIEWED_MODULE_GRAPH_UPDATES = {
+    "crates/dlm_core/src/program.rs": (
+        "d343feaeb3cece5dd85e0570d1dc158b1fbacf5bcf0ba8c46c9b8ee2aa3bb06e",
+        "ea86d502d8d46cf005fbd6490e783056c6bb6362866a1f23bb84fd0051faf77f",
+        "Resolve up to 1024 modules iteratively with dependency order, file IDs and network ABI preserved.",
+    ),
+}
+
+
 # The ordering is deliberate: historical reasons remain stable, including
 # entries whose successor is also explicitly reviewed.
 REVIEWED_UPDATE_GROUPS = (
@@ -536,6 +545,7 @@ REVIEWED_UPDATE_GROUPS = (
     (REVIEWED_FRAME_SAFETY_UPDATES, None),
     (REVIEWED_GROUPED_SIMD_UPDATES, None),
     (REVIEWED_BATCH_UPDATES, None),
+    (REVIEWED_MODULE_GRAPH_UPDATES, None),
 )
 
 

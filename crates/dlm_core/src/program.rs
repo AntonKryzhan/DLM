@@ -20,7 +20,7 @@ use crate::ids::{FileId, IdAllocator};
 use crate::parser::parse_module_with_source;
 
 /// Maximum number of modules in one program.
-pub const MAX_PROGRAM_MODULES: usize = 256;
+pub const MAX_PROGRAM_MODULES: usize = 1024;
 
 /// A root module with its imported modules in dependency order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,10 +136,7 @@ fn link(
     root: Module,
     fetch: &mut Fetch<'_>,
 ) -> Result<Program, Vec<Diagnostic>> {
-    let mut ordered: Vec<Module> = Vec::new();
-    let mut done: BTreeSet<String> = BTreeSet::new();
-    let mut stack: Vec<String> = Vec::new();
-    visit(root, fetch, &mut ordered, &mut done, &mut stack)?;
+    let mut ordered = visit(root, fetch)?;
     // Theory names are global within a program.
     let mut owners: BTreeMap<String, String> = BTreeMap::new();
     for module in &ordered {
@@ -168,34 +165,39 @@ fn link(
     Ok(program)
 }
 
-fn visit(
-    module: Module,
-    fetch: &mut Fetch<'_>,
-    ordered: &mut Vec<Module>,
-    done: &mut BTreeSet<String>,
-    stack: &mut Vec<String>,
-) -> Result<(), Vec<Diagnostic>> {
-    stack.push(module.name.clone());
-    for import in &module.imports {
+// Keep the next import index on the heap so a deep graph cannot exhaust
+// the host stack. Each module is either active or already in dependency order.
+fn visit(root: Module, fetch: &mut Fetch<'_>) -> Result<Vec<Module>, Vec<Diagnostic>> {
+    let mut ordered = Vec::new();
+    let mut done = BTreeSet::new();
+    let mut active = BTreeSet::from([root.name.clone()]);
+    let mut stack = vec![(root, 0usize)];
+    while let Some((module, next)) = stack.last_mut() {
+        let Some(import) = module.imports.get(*next) else {
+            let (module, _) = stack.pop().expect("active module");
+            done.insert(active.take(&module.name).expect("active module name"));
+            ordered.push(module);
+            continue;
+        };
+        *next += 1;
         let name = import.path.trim();
-        if name == module.name || stack.iter().any(|m| m == name) {
-            let mut cycle = stack.clone();
-            cycle.push(name.to_string());
-            return Err(vec![import_error(format!("import cycle: {}", cycle.join(" -> ")))]);
-        }
         if done.contains(name) {
             continue;
         }
-        if ordered.len() + stack.len() >= MAX_PROGRAM_MODULES {
+        if active.contains(name) {
+            let target = name.to_owned();
+            let mut cycle: Vec<_> = stack.iter().map(|(m, _)| m.name.as_str()).collect();
+            cycle.push(&target);
+            return Err(vec![import_error(format!("import cycle: {}", cycle.join(" -> ")))]);
+        }
+        if ordered.len() + active.len() >= MAX_PROGRAM_MODULES {
             return Err(vec![import_error(format!("a program may contain at most {MAX_PROGRAM_MODULES} modules"))]);
         }
         let imported = fetch(name, &module.name)?;
-        visit(imported, fetch, ordered, done, stack)?;
+        active.insert(imported.name.clone());
+        stack.push((imported, 0));
     }
-    stack.pop();
-    done.insert(module.name.clone());
-    ordered.push(module);
-    Ok(())
+    Ok(ordered)
 }
 
 /// v0.83: the entry point of a module: the `fn main()` (no parameters)
@@ -231,6 +233,39 @@ mod tests {
         assert_eq!(names, ["lib.a", "lib.b", "app"]);
         assert_eq!(program.root().name, "app");
         assert_eq!(program.dependencies().len(), 2);
+    }
+
+    #[test]
+    fn large_import_graph_counts_shared_modules_once() {
+        let mut root = String::from("module app\n");
+        let mut library = vec![module("module common\ntheory Common {\n}\n")];
+        for n in 0..MAX_PROGRAM_MODULES - 2 {
+            root.push_str(&format!("import lib.m{n}\n"));
+            library.push(module(&format!("module lib.m{n}\nimport common\ntheory M{n} {{\n}}\n")));
+        }
+        let app = module(&format!("{root}import common\ntheory App {{\n}}\n"));
+        let program = link_program(app, library.clone()).unwrap();
+        assert_eq!(program.modules.len(), MAX_PROGRAM_MODULES);
+        assert_eq!(program.modules[0].name, "common");
+        assert_eq!(program.root().source.id, FileId::ROOT);
+        let app = module(&format!("{root}import extra\ntheory App {{\n}}\n"));
+        let err = link_program(app, library).unwrap_err();
+        assert!(err[0].message.contains(&format!("at most {MAX_PROGRAM_MODULES} modules")));
+    }
+
+    #[test]
+    fn deep_import_chain_preserves_dependency_order() {
+        let chain = (0..MAX_PROGRAM_MODULES).map(|n| {
+            let import = if n == 0 { String::new() } else { format!("import m{}\n", n - 1) };
+            module(&format!("module m{n}\n{import}theory T{n} {{\n}}\n"))
+        });
+        let mut library: Vec<_> = chain.collect();
+        let root = library.pop().unwrap();
+        let program = link_program(root, library).unwrap();
+        assert_eq!(program.modules.len(), MAX_PROGRAM_MODULES);
+        for (n, m) in program.modules.iter().enumerate() {
+            assert_eq!(m.name, format!("m{n}"));
+        }
     }
 
     #[test]
